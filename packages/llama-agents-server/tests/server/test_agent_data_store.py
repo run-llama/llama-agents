@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from llama_agents.client.protocol.serializable_events import EventEnvelopeWithMetadata
 from llama_agents.server import (
     HandlerQuery,
     PersistentHandler,
+    WorkflowServer,
 )
 from llama_agents.server._store.abstract_workflow_store import Status, StoredEvent
 from llama_agents.server._store.agent_data_state_store import AgentDataStateStore
@@ -408,6 +410,82 @@ async def test_subscribe_events_already_terminated(store: AgentDataStore) -> Non
 
     assert len(collected) == 2
     assert collected[-1].event.type == "StopEvent"
+
+
+@pytest.mark.asyncio
+async def test_completed_stream_resumes_across_search_pages(
+    store: AgentDataStore,
+) -> None:
+    progress = make_envelope()
+    for _ in range(1002):
+        await store.append_event("run-1", progress)
+    await store.append_event("run-1", make_envelope(StopEvent(result="done")))
+
+    await store.update(make_handler(run_id="run-1", status="completed"))
+    limited = await store.query_events("run-1", after_sequence=0, limit=1001)
+    assert [event.sequence for event in limited] == list(range(1, 1002))
+
+    server = WorkflowServer(workflow_store=store)
+    async with AsyncClient(
+        transport=ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/events/h1?after_sequence=now")).status_code == 204
+        response = await asyncio.wait_for(
+            client.get("/events/h1?sse=true", headers={"Last-Event-ID": "0"}), timeout=5
+        )
+    assert response.status_code == 200
+    ids = [
+        int(line[4:]) for line in response.text.splitlines() if line.startswith("id: ")
+    ]
+    assert ids == list(range(1, 1003))
+    events = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events[-1]["type"] == "StopEvent"
+
+
+@pytest.mark.asyncio
+async def test_live_events_persisted_out_of_order_during_backfill(
+    store: AgentDataStore,
+    backend: FakeAgentDataBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await store.append_event("run-1", make_envelope())
+    await store.after_tick("run-1", {})
+    reading, read_ready = asyncio.Event(), asyncio.Event()
+    write_first, second_persisted = asyncio.Event(), asyncio.Event()
+
+    async def transport(request: Request) -> Response:
+        if request.url.path.endswith(":search") and not reading.is_set():
+            reading.set()
+            await read_ready.wait()
+        data = json.loads(request.content).get("data", {})
+        if data.get("sequence") == 1:
+            await write_first.wait()
+        response = backend.handle_request(request)
+        if data.get("sequence") == 2:
+            second_persisted.set()
+        return response
+
+    async with AsyncClient(
+        transport=MockTransport(transport), base_url="https://test"
+    ) as http:
+        monkeypatch.setattr(store._client, "_shared_client", http)
+        stream = store.subscribe_events("run-1")
+        async with asyncio.timeout(5):
+            first = asyncio.ensure_future(anext(stream))
+            await reading.wait()
+            await store.append_event("run-1", make_envelope())
+            await store.append_event("run-1", make_envelope())
+            await second_persisted.wait()
+            read_ready.set()
+            seen = [(await first).sequence, (await anext(stream)).sequence]
+            write_first.set()
+            await store.append_event("run-1", make_envelope(StopEvent(result="done")))
+            seen.extend([event.sequence async for event in stream])
+    assert seen == [0, 1, 2, 3]
 
 
 @pytest.mark.asyncio

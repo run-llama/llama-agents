@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -156,6 +157,16 @@ class AgentDataClient:
         order_by: str | None = None,
     ) -> list[dict[str, Any]]:
         """Search the Agent Data API and return matching items."""
+        return await anext(self.search_pages(collection, filters, page_size, order_by))
+
+    async def search_pages(
+        self,
+        collection: str,
+        filters: dict[str, Any] | None = None,
+        page_size: int = 100,
+        order_by: str | None = None,
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Yield search pages in order, following the service's continuation tokens."""
         body: dict[str, Any] = {
             "deployment_name": self._deployment_name,
             "collection": collection,
@@ -165,13 +176,18 @@ class AgentDataClient:
             body["filter"] = filters
         if order_by:
             body["order_by"] = order_by
-        resp = await self._request(
-            "POST",
-            "/api/v1/beta/agent-data/:search",
-            json=body,
-            retry_transient_errors=True,
-        )
-        return resp.json().get("items", [])
+        while True:
+            resp = await self._request(
+                "POST",
+                "/api/v1/beta/agent-data/:search",
+                json=body,
+                retry_transient_errors=True,
+            )
+            page = resp.json()
+            yield page.get("items", [])
+            if not (token := page.get("next_page_token")):
+                return
+            body["page_token"] = token
 
     async def create(self, collection: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create an item in the Agent Data API."""
