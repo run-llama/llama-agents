@@ -52,3 +52,13 @@ class TypedInputWorkflow(Workflow):
     @step
     async def echo(self, ev: TypedInputEvent) -> StopEvent:
         return StopEvent(result=ev.model_dump(mode="json"))
+
+
+class DefaultStartEvent(StartEvent):
+    name: str = "Ada"
+
+
+class DefaultStartWorkflow(Workflow):
+    @step
+    async def greet(self, ev: DefaultStartEvent) -> StopEvent:
+        return StopEvent(result=f"Hello, {ev.name}")
