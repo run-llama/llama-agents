@@ -2238,7 +2238,7 @@ wheels = [
 
 [[package]]
 name = "llama-agents-agentcore"
-version = "0.9.5"
+version = "0.9.6"
 source = { editable = "packages/llama-agents-agentcore" }
 dependencies = [
     { name = "bedrock-agentcore" },
@@ -2283,7 +2283,7 @@ dev = [
 
 [[package]]
 name = "llama-agents-appserver"
-version = "0.12.3"
+version = "0.13.0"
 source = { editable = "packages/llama-agents-appserver" }
 dependencies = [
     { name = "fastapi" },
@@ -2385,7 +2385,7 @@ dev = [
 
 [[package]]
 name = "llama-agents-control-plane"
-version = "0.12.6"
+version = "0.13.0"
 source = { editable = "packages/llama-agents-control-plane" }
 dependencies = [
     { name = "a2wsgi" },
@@ -2901,7 +2901,7 @@ dev = [
 
 [[package]]
 name = "llamactl"
-version = "0.10.4"
+version = "0.10.5"
 source = { editable = "packages/llamactl" }
 dependencies = [
     { name = "aiohttp" },

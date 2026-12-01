@@ -1,5 +1,11 @@
 # llama-agents-appserver
 
+## 0.13.0
+
+### Minor Changes
+
+- 321c73e: Bump minimum python version to 3.11 and patch dependencies.
+
 ## 0.12.3
 
 ### Patch Changes

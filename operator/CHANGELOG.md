@@ -1,5 +1,11 @@
 # llama-agents-operator
 
+## 0.12.0
+
+### Minor Changes
+
+- 7a7aa56: Make the number of old ReplicaSets kept per deployment configurable with operator.revisionHistoryLimit (default 10, unchanged).
+
 ## 0.11.4
 
 ### Patch Changes

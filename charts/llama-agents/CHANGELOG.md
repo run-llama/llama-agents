@@ -1,5 +1,20 @@
 # llama-agents
 
+## 0.13.0
+
+### Minor Changes
+
+- 7a7aa56: Make the number of old ReplicaSets kept per deployment configurable with operator.revisionHistoryLimit (default 10, unchanged).
+
+### Patch Changes
+
+- 76ed8b6: Give the operator a startup probe with a 5 minute budget and 5 second probe timeouts, so a replica that starts slowly on a busy node is not restarted in a loop.
+- Updated dependencies [321c73e]
+- Updated dependencies [7a7aa56]
+  - llama-agents-appserver@0.13.0
+  - llama-agents-control-plane@0.13.0
+  - llama-agents-operator@0.12.0
+
 ## 0.12.9
 
 ### Patch Changes

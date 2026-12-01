@@ -152,13 +152,13 @@ Partial inline (one of `accessKey`/`secretKey` set) is a template error.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | images.controlPlane.repository | string | `"llamaindex/llama-agents-control-plane"` | Control plane image repository |
-| images.controlPlane.tag | string | `"0.12.6"` | Control plane image tag |
+| images.controlPlane.tag | string | `"0.13.0"` | Control plane image tag |
 | images.controlPlane.pullPolicy | string | `"IfNotPresent"` | Control plane image pull policy |
 | images.operator.repository | string | `"llamaindex/llama-agents-operator"` | Operator image repository |
-| images.operator.tag | string | `"0.11.4"` | Operator image tag |
+| images.operator.tag | string | `"0.12.0"` | Operator image tag |
 | images.operator.pullPolicy | string | `"IfNotPresent"` | Operator image pull policy |
 | images.appserver.repository | string | `"llamaindex/llama-agents-appserver"` | Appserver image repository (used by operator for managed pods) |
-| images.appserver.tag | string | `"0.12.3"` | Appserver image tag |
+| images.appserver.tag | string | `"0.13.0"` | Appserver image tag |
 | images.appserver.pullPolicy | string | `"IfNotPresent"` | Appserver image pull policy |
 | images.nginx.repository | string | `"nginx"` | Nginx sidecar image repository |
 | images.nginx.tag | string | `"1.30.7-alpine-slim@sha256:8c950211a641ec5b23f265450517001f6bcca533666120ebe36cb4cff3d00a55"` | Nginx sidecar image tag |

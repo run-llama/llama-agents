@@ -1,5 +1,12 @@
 # llamactl
 
+## 0.10.5
+
+### Patch Changes
+
+- Updated dependencies [321c73e]
+  - llama-agents-appserver@0.13.0
+
 ## 0.10.4
 
 ### Patch Changes
