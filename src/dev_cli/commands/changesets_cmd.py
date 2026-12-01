@@ -62,8 +62,8 @@ def changeset_publish(tag: bool, dry_run: bool) -> None:
     if tag:
         if dry_run:
             click.echo("Dry run, skipping tag. Would run:")
-            click.echo("  npx @changesets/cli tag")
+            click.echo("  npx @changesets/cli git-tag")
             click.echo("  git push --tags")
         else:
-            changesets.run_command(["npx", "@changesets/cli", "tag"])
+            changesets.run_command(["npx", "@changesets/cli", "git-tag"])
             changesets.run_command(["git", "push", "--tags"])
