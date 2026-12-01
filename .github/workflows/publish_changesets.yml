@@ -82,21 +82,19 @@ jobs:
         id: changesets
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          commit: "chore: version packages"
-          title: "chore: version packages"
+          github-token: ${{ steps.app-token.outputs.token }}
+          commit-message: "chore: version packages"
+          pr-title: "chore: version packages"
           # Only manage the release PR here. Actual publishing is done by
           # the fan-out jobs below so docker builds run in parallel on
           # native amd64 / arm64 runners.
-          version: pnpm -w run version
-          setupGitUser: false
-          commitMode: github-api
+          version-script: pnpm -w run version
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
 
       # When there are pending changesets, the step above runs ``pnpm -w
-      # run version`` to build the release PR. With ``commitMode:
-      # github-api`` those edits are committed through the API and left
+      # run version`` to build the release PR. The action pushes those
+      # edits through the GitHub API, which can leave them
       # uncommitted in the local working tree. If we don't reset, the
       # plan step below scans the mutated tree, emits actions for the
       # *next* versions, and the downstream publish jobs (which do a
@@ -248,7 +246,7 @@ jobs:
         with:
           node-version: "22"
           package-manager-cache: false
-      # Install the workspace so ``pnpm exec changeset tag`` uses the
+      # Install the workspace so ``pnpm exec changeset git-tag`` uses the
       # @changesets/cli version pinned by pnpm-lock.yaml, with every
       # transitive dep locked — ``npx``/``pnpm dlx`` would ignore the
       # lockfile and resolve fresh, which we don't want in the release
@@ -260,19 +258,18 @@ jobs:
       # Use changesets/action in publish mode to (1) tag each package
       # at its current version, (2) push the tags, and (3) create a
       # GitHub Release per tag with the CHANGELOG entry as the body.
-      # The ``publish`` script is a no-op beyond ``changeset tag`` —
+      # The publish script is a no-op beyond ``changeset git-tag`` —
       # the fan-out jobs above handle the actual PyPI / Docker / Helm
-      # publishing. The action only parses ``New tag: ...`` lines from
-      # the publish script output to decide which packages to release.
+      # publishing. The action reads the tags it created from the
+      # ``CHANGESETS_OUTPUT`` file the CLI writes, so the script must call
+      # the CLI directly (it inherits that env var).
       - name: Create tags and GitHub releases
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          publish: pnpm exec changeset tag
-          setupGitUser: false
-          commitMode: github-api
-          createGithubReleases: true
+          github-token: ${{ steps.app-token.outputs.token }}
+          publish-script: pnpm exec changeset git-tag
+          create-github-releases: true
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
 
       - name: Extract published llama-agents-server version
