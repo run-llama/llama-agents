@@ -503,6 +503,46 @@ async def test_bare_union_member_routes_ordinarily_and_join_idles() -> None:
     assert join_calls == [], join_calls
 
 
+async def test_bare_union_member_of_nested_fan_out_stays_at_outer_level() -> None:
+    """`-> list[A] | B` returning B joins at the enclosing stream level.
+
+    The bare ``Result`` must not make ``process`` a producer for ``join``:
+    closing ``process``'s child stream would fire ``join([])`` and end the run
+    with an empty result.
+    """
+
+    class Item(Event):
+        complex: bool
+        n: int
+
+    class SubTask(Event):
+        n: int
+
+    class Result(Event):
+        n: int
+
+    class WF(Workflow):
+        @step
+        async def outer(self, ev: StartEvent) -> list[Item]:
+            return [Item(complex=True, n=1), Item(complex=False, n=2)]
+
+        @step
+        async def process(self, ev: Item) -> list[SubTask] | Result:
+            if ev.complex:
+                return [SubTask(n=ev.n * 10), SubTask(n=ev.n * 10 + 1)]
+            return Result(n=ev.n)
+
+        @step
+        async def reduce_sub(self, subs: list[SubTask]) -> Result:
+            return Result(n=sum(s.n for s in subs))
+
+        @step
+        async def join(self, results: list[Result]) -> StopEvent:
+            return StopEvent(result=sorted(r.n for r in results))
+
+    assert await _run(WF(timeout=8)) == [2, 21]
+
+
 async def test_bare_member_declared_both_listed_and_bare_is_single_dispatch() -> None:
     """`-> list[A] | A` returning a bare A is the declared single member."""
     join_calls: list[list[int]] = []
