@@ -1,6 +1,6 @@
 {
   "name": "llama-agents-operator",
-  "version": "0.11.4",
+  "version": "0.12.0",
   "private": false,
   "docker": {
     "dockerfile": "docker/operator.Dockerfile",
