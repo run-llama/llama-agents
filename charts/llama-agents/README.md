@@ -152,7 +152,7 @@ Partial inline (one of `accessKey`/`secretKey` set) is a template error.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | images.controlPlane.repository | string | `"llamaindex/llama-agents-control-plane"` | Control plane image repository |
-| images.controlPlane.tag | string | `"0.13.1"` | Control plane image tag |
+| images.controlPlane.tag | string | `"0.13.2"` | Control plane image tag |
 | images.controlPlane.pullPolicy | string | `"IfNotPresent"` | Control plane image pull policy |
 | images.operator.repository | string | `"llamaindex/llama-agents-operator"` | Operator image repository |
 | images.operator.tag | string | `"0.12.0"` | Operator image tag |
