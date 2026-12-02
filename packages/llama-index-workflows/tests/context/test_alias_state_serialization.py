@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 from workflows import Context, Workflow, step
 from workflows.context.serializers import JsonSerializer
-from workflows.events import StartEvent, StopEvent
+from workflows.events import Event, StartEvent, StopEvent
 
 
 class AliasedState(BaseModel):
@@ -75,3 +75,39 @@ async def test_aliased_state_survives_workflow_runs(restore_context: bool) -> No
         context = Context.from_dict(workflow, snapshot)
 
     assert await workflow.run(ctx=context) == {"document_id": "doc-42", "num_runs": 2}
+
+
+class ChildAliasedState(AliasedState):
+    completed_steps: int = 0
+
+
+class ParentUpdateEvent(Event):
+    pass
+
+
+class ParentUpdateWorkflow(Workflow):
+    @step
+    async def initialize(
+        self, ctx: Context[ChildAliasedState], ev: StartEvent
+    ) -> ParentUpdateEvent:
+        async with ctx.store.edit_state() as state:
+            state.document_id = "doc-old"
+            state.completed_steps = 7
+        return ParentUpdateEvent()
+
+    @step
+    async def update_parent(
+        self, ctx: Context[AliasedState], ev: ParentUpdateEvent
+    ) -> StopEvent:
+        await ctx.store.set_state(
+            AliasedState.model_validate({"documentId": "doc-new"})
+        )
+        return StopEvent(result=await ctx.store.get_state())
+
+
+async def test_parent_state_update_preserves_aliased_fields() -> None:
+    result = await ParentUpdateWorkflow().run()
+
+    assert isinstance(result, ChildAliasedState)
+    assert result.document_id == "doc-new"
+    assert result.completed_steps == 7
