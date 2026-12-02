@@ -19,7 +19,7 @@ images:
     repository: llamaindex/llama-agents-control-plane
     # -- Control plane image tag
     # @section -- Images
-    tag: "0.13.1"
+    tag: "0.13.2"
     # -- Control plane image pull policy
     # @section -- Images
     pullPolicy: IfNotPresent
