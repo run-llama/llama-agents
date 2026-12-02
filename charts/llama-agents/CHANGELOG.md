@@ -1,5 +1,12 @@
 # llama-agents
 
+## 0.13.1
+
+### Patch Changes
+
+- Updated dependencies [753b8ed]
+  - llama-agents-control-plane@0.13.1
+
 ## 0.13.0
 
 ### Minor Changes
