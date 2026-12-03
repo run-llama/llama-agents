@@ -20,6 +20,7 @@ from pydantic import (
     PrivateAttr,
     model_serializer,
 )
+from pydantic_core import PydanticUndefined
 
 from workflows.context.serializers import (
     JsonSerializer,
@@ -65,9 +66,15 @@ class DictLikeModel(BaseModel):
                     else [field.validation_alias]
                 )
                 for alias in aliases:
-                    key = alias.path[0] if isinstance(alias, AliasPath) else alias
-                    if isinstance(key, str):
+                    if isinstance(alias, AliasPath):
+                        if alias.search_dict_for_path(params) is PydanticUndefined:
+                            continue
+                        key = alias.path[0]
+                    else:
+                        key = alias
+                    if isinstance(key, str) and key in params:
                         field_inputs.add(key)
+                        break
         for k, v in params.items():
             if k in field_inputs:
                 fields[k] = v

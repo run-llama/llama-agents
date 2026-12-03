@@ -160,3 +160,41 @@ def test_aliased_event_json_round_trip() -> None:
 
 async def test_workflow_run_uses_aliased_start_event_input() -> None:
     assert await EchoAliasedInput(timeout=2).run(documentId="doc-123") == "doc-123"
+
+
+class ChoiceEvent(StartEvent):
+    record_id: str | None = Field(
+        default="default",
+        validation_alias=AliasChoices("recordId", AliasPath("payload", "id")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_id", "expected_data"),
+    [
+        (
+            {"payload": {"query": "weather"}},
+            "default",
+            {"payload": {"query": "weather"}},
+        ),
+        (
+            {"recordId": "first", "payload": {"id": "other"}},
+            "first",
+            {"payload": {"id": "other"}},
+        ),
+        ({"payload": {"id": None}}, None, {}),
+        ({"payload": {"id": "nested"}}, "nested", {}),
+    ],
+)
+def test_event_only_consumes_the_selected_alias(
+    params: dict[str, Any], expected_id: str | None, expected_data: dict[str, Any]
+) -> None:
+    event = ChoiceEvent(**params)
+    assert event.record_id == expected_id
+    assert event.to_dict() == expected_data
+
+    serializer = JsonSerializer()
+    restored = serializer.deserialize(serializer.serialize(event))
+    assert isinstance(restored, ChoiceEvent)
+    assert restored.record_id == expected_id
+    assert restored.to_dict() == expected_data
