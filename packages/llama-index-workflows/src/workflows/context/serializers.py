@@ -262,7 +262,8 @@ class JsonSerializer(BaseSerializer):
             if data.get("__is_pydantic") and data.get("qualified_name"):
                 module_class = self.resolve_class(data["qualified_name"])
                 with self.validation_context():
-                    return module_class.model_validate(data["value"])
+                    # model_dump() normally writes field names, not validation aliases.
+                    return module_class.model_validate(data["value"], by_name=True)
             elif data.get("__is_component") and data.get("qualified_name"):
                 module_class = self.resolve_class(data["qualified_name"])
                 with self.validation_context():
