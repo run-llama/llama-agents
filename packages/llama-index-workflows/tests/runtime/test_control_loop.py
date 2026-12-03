@@ -29,6 +29,7 @@ from workflows.events import (
     StartEvent,
     StepStateChanged,
     StopEvent,
+    UnhandledEvent,
     WorkflowCancelledEvent,
     WorkflowFailedEvent,
     WorkflowIdleEvent,
@@ -1233,6 +1234,64 @@ async def test_control_loop_emits_idle_event_with_wait_for_event(
     result = await asyncio.wait_for(task, timeout=1.0)
     assert isinstance(result, StopEvent)
     assert result.result == "received_test"
+
+
+@pytest.mark.asyncio
+async def test_control_loop_idle_event_after_unmatched_requirement_reply(
+    test_plugin: MockRunAdapter,
+) -> None:
+    """An unmatched reply must still be followed by WorkflowIdleEvent.
+
+    Regression: the live TickAddEvent path bypassed the quiescence check, so a
+    reply that failed the waiter requirements produced UnhandledEvent but left
+    the run without the idle event that idle-release consumers depend on.
+    """
+
+    class ReplyEvent(HumanResponseEvent):
+        key: str
+
+    class WaitForRequirementsWorkflow(Workflow):
+        @step
+        async def waiter(self, ev: StartEvent, ctx: Context) -> StopEvent:
+            awaited = await ctx.wait_for_event(
+                ReplyEvent,
+                waiter_event=InputRequiredEvent(),
+                waiter_id="approval",
+                requirements={"key": "current-request"},
+                timeout=None,
+            )
+            return StopEvent(result=awaited.key)
+
+    wf = WaitForRequirementsWorkflow(timeout=None)
+    task = asyncio.create_task(
+        run_control_loop(
+            workflow=wf,
+            start_event=StartEvent(),
+            test_runtime=test_plugin,
+        )
+    )
+
+    while True:
+        ev = await test_plugin.get_stream_event(timeout=1.0)
+        if isinstance(ev, WorkflowIdleEvent):
+            break
+        if isinstance(ev, StopEvent):
+            raise AssertionError("workflow stopped before becoming idle")
+
+    # A reply that does not match the waiter requirements is unhandled...
+    await test_plugin.send_event(TickAddEvent(event=ReplyEvent(key="other-request")))
+    unhandled = await test_plugin.get_stream_event(timeout=1.0)
+    assert isinstance(unhandled, UnhandledEvent)
+
+    # ...but the run must still report idle afterwards.
+    idle_after_unmatched = await test_plugin.get_stream_event(timeout=1.0)
+    assert isinstance(idle_after_unmatched, WorkflowIdleEvent)
+
+    # The matching reply completes the workflow.
+    await test_plugin.send_event(TickAddEvent(event=ReplyEvent(key="current-request")))
+    result = await asyncio.wait_for(task, timeout=1.0)
+    assert isinstance(result, StopEvent)
+    assert result.result == "current-request"
 
 
 @pytest.mark.asyncio

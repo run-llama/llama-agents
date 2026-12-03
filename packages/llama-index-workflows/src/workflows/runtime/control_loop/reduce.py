@@ -285,6 +285,12 @@ def _reduce_live_tick(
         if state is init:
             state = replace(init)
         state.journal_seq = init.journal_seq + 1
+        # Match _reduce_tick_body: a live add-event tick must still schedule the
+        # quiescence check. Without it an unmatched event (e.g. a reply that
+        # fails waiter requirements) publishes UnhandledEvent but never the
+        # WorkflowIdleEvent that idle-release consumers wait for.
+        if _check_idle_state(state):
+            commands.append(CommandScheduleIdleCheck())
         return tick, state, commands
     state, commands = _reduce_tick(tick, init, now_seconds, run_id)
     return tick, state, commands
