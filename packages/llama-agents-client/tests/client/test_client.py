@@ -12,6 +12,7 @@ import httpx
 import pytest
 from client_test_workflows import (
     CrashingWorkflow,
+    DefaultStartWorkflow,
     GreetEvent,
     GreetingWorkflow,
     InputEvent,
@@ -124,6 +125,25 @@ async def test_run_workflow_with_json_encoded_start_event(
     assert handler.status == "completed"
     assert handler.result is not None
     assert handler.result.value["result"] == event.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nowait", [False, True])
+async def test_run_workflow_with_default_start_event(
+    server: WorkflowServer, client: WorkflowClient, nowait: bool
+) -> None:
+    server.add_workflow(name="default-start", workflow=DefaultStartWorkflow())
+    if nowait:
+        handler = await client.run_workflow_nowait("default-start")
+        handler = await client.wait_for_handler(
+            handler.handler_id, timeout=5, poll_interval=0
+        )
+    else:
+        handler = await client.run_workflow("default-start")
+
+    assert handler.status == "completed"
+    assert handler.result is not None
+    assert handler.result.value["result"] == "Hello, Ada"
 
 
 @pytest.mark.asyncio
