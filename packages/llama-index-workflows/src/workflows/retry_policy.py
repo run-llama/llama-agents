@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import warnings
@@ -464,6 +465,26 @@ class wait_none(wait_fixed):
         super().__init__(0)
 
 
+def _capped_exponential_delay(
+    multiplier: float, exp_base: float, attempts: int, ceiling: float
+) -> float:
+    try:
+        return min(multiplier * exp_base**attempts, ceiling)
+    except OverflowError:
+        if multiplier == 0:
+            return min(0.0, ceiling)
+        if multiplier < 0 or exp_base <= 0:
+            raise
+        # The power can overflow before a small multiplier brings the delay
+        # back into range. Apply the multiplier before exponentiating again.
+        try:
+            return min(
+                math.exp(math.log(multiplier) + attempts * math.log(exp_base)), ceiling
+            )
+        except OverflowError:
+            return ceiling
+
+
 class wait_exponential(_WaitStrategyBase):
     """
     Wait with exponentially increasing delays, clamped between ``min`` and ``max``.
@@ -492,7 +513,9 @@ class wait_exponential(_WaitStrategyBase):
     def __call__(self, attempts: int, *, seed: int | None = None) -> float:
         return max(
             max(0.0, self.min),
-            min(self.multiplier * self.exp_base**attempts, self.max),
+            _capped_exponential_delay(
+                self.multiplier, self.exp_base, attempts, self.max
+            ),
         )
 
 
@@ -572,7 +595,9 @@ class wait_exponential_jitter(_WaitStrategyBase):
         self.jitter = jitter
 
     def __call__(self, attempts: int, *, seed: int | None = None) -> float:
-        base = min(self.initial * self.exp_base**attempts, self.max)
+        base = _capped_exponential_delay(
+            self.initial, self.exp_base, attempts, self.max
+        )
         rng = random.Random(seed) if seed is not None else random
         return min(base + rng.uniform(0, self.jitter), self.max)
 
@@ -606,7 +631,9 @@ class wait_random_exponential(_WaitStrategyBase):
         rng = random.Random(seed) if seed is not None else random
         upper = max(
             max(0.0, self.min),
-            min(self.multiplier * self.exp_base**attempts, self.max),
+            _capped_exponential_delay(
+                self.multiplier, self.exp_base, attempts, self.max
+            ),
         )
         return rng.uniform(self.min, upper)
 
