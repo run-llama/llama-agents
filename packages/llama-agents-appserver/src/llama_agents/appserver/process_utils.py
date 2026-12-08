@@ -29,16 +29,57 @@ def run_process(
 
     spawned = _spawn_process(cmd, cwd=cwd, env=env, use_pty=use_pty)
     threads: list[threading.Thread] = []
+    process_finished = False
     try:
         spawned.cleanup()
         _log_command(cmd, prefixer)
-        threads = _start_stream_threads(spawned.sources, prefixer)
+        _start_stream_threads(spawned.sources, prefixer, threads=threads)
         ret = spawned.process.wait()
+        process_finished = True
         if ret != 0:
             raise subprocess.CalledProcessError(ret, cmd)
+    except BaseException:
+        if not process_finished:
+            _terminate_process(spawned.process)
+            if not threads:
+                _close_stream_sources(spawned.sources)
+        raise
     finally:
         for t in threads:
             t.join()
+
+
+def _terminate_process(
+    process: subprocess.Popen[str] | subprocess.Popen[bytes],
+) -> None:
+    """Stop and reap a child when ``run_process`` exits abnormally."""
+    if process.poll() is not None:
+        return
+
+    try:
+        process.terminate()
+    except OSError:
+        # The child may have exited between poll() and terminate().
+        if process.poll() is not None:
+            return
+
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _close_stream_sources(sources: list[tuple[int | TextIO, TextIO]]) -> None:
+    """Close output handles when streaming threads were never started."""
+    for source, _ in sources:
+        try:
+            if isinstance(source, int):
+                os.close(source)
+            else:
+                source.close()
+        except OSError:
+            pass
 
 
 def spawn_process(
@@ -223,15 +264,17 @@ def _log_command(cmd: list[str], transform: Callable[[str], str | None] | None) 
 def _start_stream_threads(
     sources: list[tuple[int | TextIO, TextIO]],
     transform: Callable[[str], str | None] | None,
+    *,
+    threads: list[threading.Thread] | None = None,
 ) -> list[threading.Thread]:
-    threads: list[threading.Thread] = []
+    started_threads = threads if threads is not None else []
     for src, dst in sources:
         t = threading.Thread(
             target=_stream_source, args=(src, dst, transform), daemon=True
         )
         t.start()
-        threads.append(t)
-    return threads
+        started_threads.append(t)
+    return started_threads
 
 
 class BootstrapHandler(logging.Handler):
