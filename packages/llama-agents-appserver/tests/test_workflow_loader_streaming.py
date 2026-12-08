@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 LlamaIndex Inc.
 from __future__ import annotations
 
 import io
@@ -24,13 +26,154 @@ def _no_color(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _FakePopen:
-    def __init__(self, text: str, ret: int = 0) -> None:
+    def __init__(
+        self,
+        text: str,
+        ret: int = 0,
+        *,
+        interrupt_wait: bool = False,
+        terminate_exits: bool = True,
+    ) -> None:
         self.stdout = io.StringIO(text)
         self.stderr = io.StringIO("")
         self._ret = ret
+        self._running = True
+        self._interrupt_wait = interrupt_wait
+        self._terminate_exits = terminate_exits
+        self.terminated = False
+        self.killed = False
+        self.wait_timeouts: list[float | None] = []
 
-    def wait(self) -> int:
+    def poll(self) -> int | None:
+        return None if self._running else self._ret
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self._terminate_exits:
+            self._running = False
+            self._ret = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self._running = False
+        self._ret = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if self._interrupt_wait and timeout is None:
+            self._interrupt_wait = False
+            raise KeyboardInterrupt
+        if self._running and timeout is not None:
+            raise subprocess.TimeoutExpired("cmd", timeout)
+        self._running = False
         return self._ret
+
+
+class _JoinAfterExit:
+    def __init__(self, process: _FakePopen, *, fail_start: bool = False) -> None:
+        self.process = process
+        self.fail_start = fail_start
+        self.joined = False
+
+    def start(self) -> None:
+        if self.fail_start:
+            raise RuntimeError("thread start failed")
+
+    def join(self) -> None:
+        assert self.process.poll() is not None
+        self.joined = True
+
+
+def test_run_process_stops_and_reaps_child_if_command_logging_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePopen("", terminate_exits=False)
+
+    def fake_popen(*args: object, **kwargs: object) -> _FakePopen:
+        return process
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+
+    def fail_logging(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("logging failed")
+
+    monkeypatch.setattr(
+        "llama_agents.appserver.process_utils._log_command", fail_logging
+    )
+
+    with pytest.raises(RuntimeError, match="logging failed"):
+        run_process(["echo"], use_tty=False)
+
+    assert process.terminated
+    assert process.killed
+    assert process.poll() is not None
+    assert process.wait_timeouts == [1.0, None]
+    assert process.stdout.closed
+    assert process.stderr.closed
+
+
+def test_run_process_stops_child_before_joining_stream_threads_on_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePopen("", interrupt_wait=True)
+    thread = _JoinAfterExit(process)
+
+    def fake_popen(*args: object, **kwargs: object) -> _FakePopen:
+        return process
+
+    def fake_start_stream_threads(
+        sources: object,
+        transform: object,
+        *,
+        threads: list[_JoinAfterExit] | None = None,
+    ) -> list[_JoinAfterExit]:
+        if threads is None:
+            return [thread]
+        threads.append(thread)
+        return threads
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "llama_agents.appserver.process_utils._start_stream_threads",
+        fake_start_stream_threads,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        run_process(["echo"], use_tty=False)
+
+    assert process.terminated
+    assert not process.killed
+    assert process.poll() is not None
+    assert thread.joined
+    assert process.wait_timeouts == [None, 1.0]
+
+
+def test_run_process_stops_child_before_joining_partially_started_stream_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePopen("")
+    first_thread = _JoinAfterExit(process)
+    failing_thread = _JoinAfterExit(process, fail_start=True)
+    threads = iter((first_thread, failing_thread))
+
+    def fake_popen(*args: object, **kwargs: object) -> _FakePopen:
+        return process
+
+    def fake_thread(*args: object, **kwargs: object) -> _JoinAfterExit:
+        return next(threads)
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "llama_agents.appserver.process_utils.threading.Thread", fake_thread
+    )
+
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        run_process(["echo"], use_tty=False)
+
+    assert process.terminated
+    assert first_thread.joined
+    assert not process.stdout.closed
+    assert not process.stderr.closed
 
 
 def test_run_process_success_and_failure(
