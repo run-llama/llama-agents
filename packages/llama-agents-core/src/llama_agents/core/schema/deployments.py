@@ -273,8 +273,13 @@ class LlamaDeploymentSpec(Base):
     secretName: str | None = None
     # when true, the deployment will prebuild the UI assets and serve them from a static file server
     staticAssetsPath: str | None = None
+    # explicit image repository (operator default when unset)
+    image: str | None = None
     # explicit imageTag (operator will use this if provided)
     imageTag: str | None = None
+    # LlamaDeploymentTemplate to apply; the operator uses "default" when unset.
+    # Kept on the model so updates, which replace the whole spec, don't drop it.
+    templateName: str | None = None
     suspended: bool = False
     # monotonically increasing counter to force a new build (retry failed builds)
     buildGeneration: int = 0

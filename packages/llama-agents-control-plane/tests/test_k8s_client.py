@@ -538,6 +538,31 @@ async def test_update_deployment_basic_fields(
     assert result.repo_url == "https://github.com/user/new-repo.git"
 
 
+@patch("llama_agents.control_plane.k8s_client.get_deployment")
+@pytest.mark.asyncio
+async def test_update_deployment_keeps_template_name(
+    mock_get_deployment: MagicMock,
+    mock_k8s: MagicMock,
+) -> None:
+    """An update replaces the whole spec, so templateName must round-trip."""
+    existing_deployment = create_deployment_mock()
+    existing_deployment["spec"] = {
+        "projectId": "test-project",
+        "repoUrl": "https://github.com/user/repo.git",
+        "templateName": "large",
+    }
+    mock_k8s.k8s_custom_objects.get_namespaced_custom_object.return_value = (
+        existing_deployment
+    )
+
+    await k8s_client.update_deployment("test-deploy", DeploymentUpdate(git_ref="v2"))
+
+    call_args = mock_k8s.k8s_custom_objects.replace_namespaced_custom_object.call_args
+    updated_body = call_args[1]["body"]
+    assert updated_body["spec"]["gitRef"] == "v2"
+    assert updated_body["spec"]["templateName"] == "large"
+
+
 @patch(
     "llama_agents.control_plane.k8s_client.get_deployment",
     new_callable=AsyncMock,
