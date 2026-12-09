@@ -1,6 +1,9 @@
 import argparse
 import asyncio
+import contextlib
 import logging
+import os
+import signal
 import subprocess
 import sys
 from typing import Literal
@@ -40,7 +43,46 @@ def run_server_subprocess(
     if not access_log:
         cmd.append("--no-access-log")
 
-    return subprocess.Popen(cmd)
+    # Put the uvicorn reloader in its own session/process group so that the
+    # reloader and the worker it spawns can be stopped together.
+    if sys.platform == "win32":
+        return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    return subprocess.Popen(cmd, start_new_session=True)
+
+
+def _signal_process_tree(proc: subprocess.Popen, sig: signal.Signals) -> None:
+    """Send ``sig`` to ``proc`` and every descendant in its process group."""
+    if proc.poll() is not None and sys.platform == "win32":
+        return
+    try:
+        if sys.platform == "win32":
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
+        else:
+            os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+async def _stop_process_trees(
+    procs: list[subprocess.Popen], grace_period: float = 10.0
+) -> None:
+    """Terminate the given server process trees, escalating to SIGKILL if needed."""
+    for proc in procs:
+        _signal_process_tree(proc, signal.SIGTERM)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + grace_period
+    for proc in procs:
+        while proc.poll() is None and loop.time() < deadline:
+            await asyncio.sleep(0.1)
+    for proc in procs:
+        # The reloader may have exited while a worker it spawned is still alive,
+        # so signal the whole group even when the direct child has exited.
+        _signal_process_tree(proc, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
 
 
 async def run_server_async(
@@ -87,26 +129,52 @@ async def run_servers(
     )
 
     if reload:
-        # Start both servers as subprocesses with reload
-        cp = run_server_subprocess(
-            app_path="llama_agents.control_plane.manage_api.manage_app:app",
-            host=host,
-            port=manage_api_port,
-            name="Control Plane",
-            log_level=log_level,
-            access_log=access_log,
-        )
-        ba = run_server_subprocess(
-            app_path="llama_agents.control_plane.build_api.build_app:build_app",
-            host=host,
-            port=build_api_port,
-            name="Build API",
-            log_level=log_level,
-            access_log=access_log,
-        )
-        # Wait for both processes
-        cp.wait()
-        ba.wait()
+        # Start both servers as subprocesses with reload. The synchronous
+        # Popen handles are polled from the event loop so that cancellation
+        # (Ctrl-C) and SIGTERM can run the cleanup below.
+        procs: list[subprocess.Popen] = []
+        loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+        handled_signals: list[signal.Signals] = []
+        if sys.platform != "win32":
+            for sig in (signal.SIGTERM,):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(sig, stop.set)
+                    handled_signals.append(sig)
+        try:
+            procs.append(
+                run_server_subprocess(
+                    app_path="llama_agents.control_plane.manage_api.manage_app:app",
+                    host=host,
+                    port=manage_api_port,
+                    name="Control Plane",
+                    log_level=log_level,
+                    access_log=access_log,
+                )
+            )
+            procs.append(
+                run_server_subprocess(
+                    app_path="llama_agents.control_plane.build_api.build_app:build_app",
+                    host=host,
+                    port=build_api_port,
+                    name="Build API",
+                    log_level=log_level,
+                    access_log=access_log,
+                )
+            )
+            # Return as soon as either server exits or a stop signal arrives.
+            stop_task = asyncio.create_task(stop.wait())
+            try:
+                while not stop.is_set() and all(p.poll() is None for p in procs):
+                    await asyncio.wait([stop_task], timeout=0.2)
+            finally:
+                stop_task.cancel()
+        finally:
+            for sig in handled_signals:
+                loop.remove_signal_handler(sig)
+            # Shield the cleanup so a cancellation that is already being
+            # delivered (Ctrl-C) cannot interrupt stopping the children.
+            await asyncio.shield(_stop_process_trees(procs))
     else:
         # Start both servers as async tasks
         cp_task = run_server_async(
