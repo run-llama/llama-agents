@@ -904,10 +904,15 @@ def _apply_step_result(
         snapshot_events = this_execution.shared_state.collected_events.get(
             result.event_id, []
         )
+        # Pickled results from older runs do not acquire new model defaults.
+        check_generation = getattr(result, "check_generation", False)
         # Schedule one rerun per batch. Later writes append to the buffer.
-        if acc.rerun_invocation_id is None and len(collected_events) > len(
-            snapshot_events
-        ):
+        stale = (
+            _collect_buffer_diverged(worker_state, this_execution, result.event_id)
+            if check_generation
+            else len(collected_events) > len(snapshot_events)
+        )
+        if acc.rerun_invocation_id is None and stale:
             # rerun it, and don't append now to ensure serializability
             # updating the run state
             acc.step_no_longer_in_progress = False
@@ -917,7 +922,7 @@ def _apply_step_result(
             acc.commands.append(
                 CommandRunWorker(
                     step_id=step_id,
-                    event=result.event,
+                    event=this_execution.event if check_generation else result.event,
                     bound_events=this_execution.bound_events,
                     id=this_execution.worker_id,
                     invocation_namespace=path,
@@ -929,12 +934,19 @@ def _apply_step_result(
             state.workers[step_id].bump_collect_generation(result.event_id)
     elif isinstance(result, DeleteCollectedEvent):
         if did_complete_step:  # allow retries to grab the events
-            # indicates that a run has successfully collected its events, and they can be deleted from the collected events state
-            if (
-                state.workers[step_id].collected_events.pop(result.event_id, None)
-                is not None
-            ):
-                state.workers[step_id].bump_collect_generation(result.event_id)
+            buffered = worker_state.collected_events.pop(result.event_id, None)
+            if buffered is not None:
+                remaining = []
+                consumed_indices = getattr(result, "consumed_indices", None)
+                if consumed_indices is not None:
+                    consumed = set(consumed_indices)
+                    remaining = [e for i, e in enumerate(buffered) if i not in consumed]
+                unconsumed_event = getattr(result, "unconsumed_event", None)
+                if unconsumed_event is not None:
+                    remaining.append(unconsumed_event)
+                if remaining:
+                    worker_state.collected_events[result.event_id] = remaining
+                worker_state.bump_collect_generation(result.event_id)
     elif isinstance(result, AddWaiter):
         # indicates that a run has added a waiter to the collected waiters state
         existing = next(

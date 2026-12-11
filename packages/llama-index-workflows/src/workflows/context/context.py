@@ -451,7 +451,8 @@ class Context(Generic[MODEL_T]):
 
         This utility is helpful when a step can receive multiple event types
         and needs to proceed only when it has a full set. The returned list is
-        ordered according to `expected`.
+        ordered according to `expected`. If more events of a requested type
+        arrive than one batch needs, later batches consume them in arrival order.
 
         Args:
             ev (Event): The incoming event to add to the buffer.

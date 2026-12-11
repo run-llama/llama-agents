@@ -379,6 +379,9 @@ class DeleteCollectedEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
     type: Literal["delete_collected"] = "delete_collected"
     event_id: str
+    # A legacy result or an exact match consumes the entire buffer.
+    consumed_indices: list[int] | None = None
+    unconsumed_event: SerializableOptionalEvent = None
 
 
 class AddCollectedEvent(BaseModel):
@@ -388,6 +391,8 @@ class AddCollectedEvent(BaseModel):
     type: Literal["add_collected"] = "add_collected"
     event_id: str
     event: SerializableEvent
+    # Older journals retry an add only when the buffer has grown.
+    check_generation: bool = False
 
 
 class AddWaiter(BaseModel, Generic[EventType]):
