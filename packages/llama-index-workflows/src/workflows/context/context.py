@@ -451,7 +451,10 @@ class Context(Generic[MODEL_T]):
 
         This utility is helpful when a step can receive multiple event types
         and needs to proceed only when it has a full set. The returned list is
-        ordered according to `expected`.
+        ordered according to `expected`. Later batches consume surplus events
+        of each type in buffer order. With concurrent workers, a step can run
+        again if its buffer changed during execution. Side effects performed
+        directly by the step can therefore repeat.
 
         Args:
             ev (Event): The incoming event to add to the buffer.
