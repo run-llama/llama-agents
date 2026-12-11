@@ -9,6 +9,7 @@ particularly around run_id matching and state store availability.
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Generator, cast
@@ -428,29 +429,109 @@ async def test_replay_wait_for_next_task_timeout_returns_none(
 
 
 @pytest.mark.asyncio
-async def test_async_launch_runs_dbos_launch_on_caller_loop(
+async def test_async_launch_and_destroy_keep_application_loop_responsive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Async launch should preserve the active application loop."""
+    """DBOS can synchronously wait on the launch loop during shutdown."""
     runtime = DBOSRuntime(run_migrations_on_launch=False)
+    loop = asyncio.get_running_loop()
+    callback_ran = threading.Event()
     observed: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
 
     def fake_launch() -> None:
         observed["loop"] = asyncio.get_running_loop()
 
-    fake_dbos = SimpleNamespace(launch=fake_launch, destroy=lambda: None)
-    monkeypatch.setattr("llama_agents.dbos.runtime.DBOS", fake_dbos)
-    monkeypatch.setattr(
-        DBOSRuntime,
-        "_get_sql_engine",
-        lambda self: _fake_sqlite_engine(),
-    )
+    def fake_destroy() -> None:
+        loop.call_soon_threadsafe(callback_ran.set)
+        assert callback_ran.wait(timeout=2), "DBOS.destroy blocked the application loop"
+
+    monkeypatch.setattr(DBOS, "launch", fake_launch)
+    monkeypatch.setattr(DBOS, "destroy", fake_destroy)
+    monkeypatch.setattr(runtime, "_get_sql_engine", _fake_sqlite_engine)
 
     await runtime.launch()
-
-    assert observed["loop"] is asyncio.get_running_loop()
-
+    assert observed["loop"] is loop
     await runtime.destroy()
+    assert callback_ran.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_destroy_finishes_before_relaunch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = DBOSRuntime(run_migrations_on_launch=False)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def fake_destroy() -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        calls.append("destroyed")
+
+    monkeypatch.setattr(DBOS, "launch", lambda: calls.append("launched"))
+    monkeypatch.setattr(DBOS, "destroy", fake_destroy)
+    monkeypatch.setattr(runtime, "_get_sql_engine", _fake_sqlite_engine)
+
+    async def relaunch_and_destroy() -> None:
+        await runtime.launch()
+        await runtime.destroy()
+
+    await runtime.launch()
+    shutdown = asyncio.create_task(runtime.destroy())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    second_shutdown = asyncio.create_task(runtime.destroy())
+    relaunch = asyncio.create_task(relaunch_and_destroy())
+    try:
+        await asyncio.sleep(0)  # Both waiters enter before the owner is cancelled.
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        assert not second_shutdown.done()
+        assert not relaunch.done()
+    finally:
+        release.set()
+        results = await asyncio.gather(
+            shutdown, second_shutdown, relaunch, return_exceptions=True
+        )
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1:] == [None, None]
+    assert calls == ["launched", "destroyed", "launched", "destroyed"]
+    assert not runtime.is_launched
+
+
+@pytest.mark.asyncio
+async def test_lease_loss_and_concurrent_destroy_share_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = DBOSRuntime(run_migrations_on_launch=False)
+    releasing = asyncio.Event()
+    finish = asyncio.Event()
+    lost = asyncio.Event()
+
+    async def release() -> None:
+        releasing.set()
+        await asyncio.wait_for(finish.wait(), timeout=5)
+
+    lease = SimpleNamespace(
+        lease_lost_event=lost, release=AsyncMock(side_effect=release)
+    )
+    monkeypatch.setattr(runtime, "_get_sql_engine", _fake_sqlite_engine)
+    with patch.object(DBOS, "launch"), patch.object(DBOS, "destroy") as destroy:
+        await runtime.launch()
+        monkeypatch.setattr(runtime, "_lease_manager", lease)
+        watcher = asyncio.create_task(runtime._watch_lease())
+        runtime._lease_watch_task = watcher
+        lost.set()
+        await asyncio.wait_for(releasing.wait(), timeout=5)
+        other = asyncio.create_task(runtime.destroy())
+        asyncio.get_running_loop().call_soon(finish.set)
+        await asyncio.wait_for(asyncio.gather(watcher, other), timeout=5)
+
+    lease.release.assert_awaited_once()
+    destroy.assert_called_once_with()
+    assert not runtime.is_launched
 
 
 def test_launch_sync_offloads_dbos_launch_from_asyncio_run_loop(
