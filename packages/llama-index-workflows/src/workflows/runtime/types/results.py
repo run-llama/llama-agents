@@ -153,6 +153,9 @@ class StepWorkerState:
     work_item_id: str | None = None
     # ctx.send_event uses this dispatch ID to identify each send.
     invocation_id: str | None = None
+    # Buffer writes already committed by this work item before redelivery.
+    # None identifies a pre-receipt snapshot of an unfinished invocation.
+    prior_collect_calls: frozenset[tuple[str, int]] | None = frozenset()
 
     def _deepcopy(self) -> StepWorkerState:
         return StepWorkerState(
@@ -165,6 +168,7 @@ class StepWorkerState:
             scope_path=self.scope_path,
             work_item_id=self.work_item_id,
             invocation_id=self.invocation_id,
+            prior_collect_calls=self.prior_collect_calls,
         )
 
 
@@ -287,6 +291,7 @@ class Returns:
     """
 
     return_values: list[StepFunctionResult]
+    collect_call_counts: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 class WaitingForEvent(Exception, Generic[EventType]):
@@ -391,8 +396,9 @@ class AddCollectedEvent(BaseModel):
     type: Literal["add_collected"] = "add_collected"
     event_id: str
     event: SerializableEvent
-    # Older journals retry an add only when the buffer has grown.
-    check_generation: bool = False
+    # Position among this work item's calls for the same buffer. Older
+    # journals omit it and retain their original append/retry semantics.
+    call_index: int | None = None
 
 
 class AddWaiter(BaseModel, Generic[EventType]):

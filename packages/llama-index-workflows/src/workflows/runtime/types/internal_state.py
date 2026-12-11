@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, TypeVar
 
@@ -422,6 +423,7 @@ def _broker_to_serialized(
             in_progress=in_progress,
             collected_events=collected_events,
             collect_generations=dict(worker_state.collect_generations),
+            collect_receipts=worker_state.collect_receipts,
             static_collect_events=[
                 serializer.serialize(ev) for ev in worker_state.static_collect_events
             ],
@@ -539,6 +541,8 @@ def _load_broker_from_serialized(
             for buffer_id, events in worker_data.collected_events.items()
         }
         worker.collect_generations = dict(worker_data.collect_generations)
+        if worker_data.collect_receipts is not None:
+            worker.collect_receipts = deepcopy(worker_data.collect_receipts)
         worker.static_collect_events = [
             serializer.deserialize(ev) for ev in worker_data.static_collect_events
         ]
@@ -583,6 +587,8 @@ def _load_broker_from_serialized(
             for ip in worker_data.in_progress
             if ip.invocation_id is not None
         ]
+        if worker_data.collect_receipts is None:
+            worker._restore_legacy_collect_receipts()
 
 
 def _deserialize_in_progress(
@@ -610,6 +616,7 @@ def _deserialize_in_progress(
             scope_path=attempt.scope_path,
             work_item_id=attempt.work_item_id,
             invocation_id=data.invocation_id,
+            prior_collect_calls=worker.prior_collect_calls(attempt.work_item_id),
         ),
         attempts=attempt.attempts or 0,
         first_attempt_at=attempt.first_attempt_at or 0.0,
@@ -923,11 +930,47 @@ class InternalStepWorkerState:
     collected_waiters: list[StepWorkerWaiter]
     static_collect_events: list[Event] = field(default_factory=list)
     collect_generations: dict[str, int] = field(default_factory=dict)
+    collect_receipts: dict[str, list[tuple[str, int]] | None] = field(
+        default_factory=dict
+    )
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         if "collect_generations" not in state:
             self.collect_generations = {}
+        if "collect_receipts" not in state:
+            self._restore_legacy_collect_receipts()
+
+    def _restore_legacy_collect_receipts(self) -> None:
+        # A retry or suspended invocation may already have buffered its input.
+        # Older snapshots can lack even its work ID. Give it an identity that
+        # survives requeue and re-save without advancing the broker's sequence.
+        self.collect_receipts = {}
+        attempts = [*self.queue, *self.in_progress]
+        known_ids = {item.work_item_id for item in [*attempts, *self.collected_waiters]}
+        legacy_index = 0
+        retries = (item for item in attempts if (item.attempts or 0) > 0)
+        for item in [*retries, *self.collected_waiters]:
+            if item.work_item_id is None:
+                while f"legacy_collect_{legacy_index}" in known_ids:
+                    legacy_index += 1
+                item.work_item_id = f"legacy_collect_{legacy_index}"
+                legacy_index += 1
+            self.collect_receipts[item.work_item_id] = None
+        for ip in self.in_progress:
+            ip.shared_state = dataclasses.replace(
+                ip.shared_state,
+                work_item_id=ip.work_item_id,
+                prior_collect_calls=self.prior_collect_calls(ip.work_item_id),
+            )
+
+    def prior_collect_calls(
+        self, work_item_id: str | None
+    ) -> frozenset[tuple[str, int]] | None:
+        if work_item_id is None or work_item_id not in self.collect_receipts:
+            return frozenset()
+        calls = self.collect_receipts[work_item_id]
+        return frozenset(calls) if calls is not None else None
 
     def _deepcopy(self) -> InternalStepWorkerState:
         return InternalStepWorkerState(
@@ -938,6 +981,7 @@ class InternalStepWorkerState:
             static_collect_events=list(self.static_collect_events),
             collected_waiters=[dataclasses.replace(x) for x in self.collected_waiters],
             collect_generations=dict(self.collect_generations),
+            collect_receipts=deepcopy(self.collect_receipts),
         )
 
     def bump_collect_generation(self, buffer_id: str) -> None:

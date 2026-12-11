@@ -169,6 +169,20 @@ class InternalContext(Generic[MODEL_T]):
         if type(ev) not in needed:
             return None
 
+        call_index = step_ctx.returns.collect_call_counts.get(buffer_id, 0)
+        step_ctx.returns.collect_call_counts[buffer_id] = call_index + 1
+        prior = step_ctx.state.prior_collect_calls
+        if prior is None:
+            # Old snapshots have no call identities. Re-enter with the old
+            # per-type quota for this delivery, as the old collector would.
+            if (
+                sum(type(event) is type(ev) for event in collected_events)
+                >= needed[type(ev)]
+            ):
+                return None
+        elif (buffer_id, call_index) in prior:
+            return None
+
         by_type: dict[type[Event], deque[Event]] = defaultdict(deque)
         consumed: list[int] = []
         for index, pending in enumerate(chain(collected_events, (ev,))):
@@ -182,7 +196,7 @@ class InternalContext(Generic[MODEL_T]):
 
         if len(consumed) < len(expected):
             step_ctx.returns.return_values.append(
-                AddCollectedEvent(event_id=buffer_id, event=ev, check_generation=True)
+                AddCollectedEvent(event_id=buffer_id, event=ev, call_index=call_index)
             )
             return None
 
