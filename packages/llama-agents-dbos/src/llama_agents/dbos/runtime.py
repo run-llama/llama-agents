@@ -1044,7 +1044,7 @@ class DBOSRuntime(Runtime):
                 Set to False when DBOS lifecycle is managed externally
                 (e.g., shared across multiple runtimes in tests).
         """
-        if self._destroy_task is not None:
+        if self._destroy_task is not None and not self._destroy_task.done():
             await asyncio.shield(self._destroy_task)
             return
         if not self._dbos_launched:
@@ -1064,7 +1064,9 @@ class DBOSRuntime(Runtime):
             if cancellation is not None:
                 raise cancellation
         finally:
-            self._destroy_task = None
+            # A waiter may already have relaunched and started the next teardown.
+            if self._destroy_task is task:
+                self._destroy_task = None
 
     async def _destroy(self, destroy_dbos: bool) -> None:
         # Cancel lease watcher first to avoid re-entrant destroy

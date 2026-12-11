@@ -473,14 +473,20 @@ async def test_cancelled_destroy_finishes_before_relaunch(
     monkeypatch.setattr(DBOS, "launch", lambda: calls.append("launched"))
     monkeypatch.setattr(DBOS, "destroy", fake_destroy)
     monkeypatch.setattr(runtime, "_get_sql_engine", _fake_sqlite_engine)
+
+    async def relaunch_and_destroy() -> None:
+        await runtime.launch()
+        await runtime.destroy()
+
     await runtime.launch()
     shutdown = asyncio.create_task(runtime.destroy())
     await asyncio.wait_for(started.wait(), timeout=5)
-    shutdown.cancel()
     second_shutdown = asyncio.create_task(runtime.destroy())
-    relaunch = asyncio.create_task(runtime.launch())
+    relaunch = asyncio.create_task(relaunch_and_destroy())
     try:
-        await asyncio.sleep(0)  # Let all three callers reach the pending teardown.
+        await asyncio.sleep(0)  # Both waiters enter before the owner is cancelled.
+        shutdown.cancel()
+        await asyncio.sleep(0)
         assert not shutdown.done()
         assert not second_shutdown.done()
         assert not relaunch.done()
@@ -491,7 +497,8 @@ async def test_cancelled_destroy_finishes_before_relaunch(
         )
     assert isinstance(results[0], asyncio.CancelledError)
     assert results[1:] == [None, None]
-    assert calls == ["launched", "destroyed", "launched"]
+    assert calls == ["launched", "destroyed", "launched", "destroyed"]
+    assert not runtime.is_launched
 
 
 @pytest.mark.asyncio
