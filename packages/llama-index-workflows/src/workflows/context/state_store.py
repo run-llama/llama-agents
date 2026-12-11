@@ -615,9 +615,9 @@ def merge_state(current_state: MODEL_T, incoming: BaseModel) -> MODEL_T:
     if isinstance(incoming, current_type):
         return incoming  # type: ignore[return-value]
     elif issubclass(current_type, new_type):
-        parent_data = incoming.model_dump()
+        parent_data = incoming.model_dump(by_alias=False)
         return current_type.model_validate(
-            {**current_state.model_dump(), **parent_data}, by_name=True
+            {**current_state.model_dump(by_alias=False), **parent_data}, by_name=True
         )
     else:
         raise ValueError(

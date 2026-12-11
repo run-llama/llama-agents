@@ -9,6 +9,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 from workflows import Context, Workflow, step
 from workflows.context.serializers import JsonSerializer
+from workflows.context.state_store import merge_state
 from workflows.events import Event, StartEvent, StopEvent
 
 
@@ -77,7 +78,30 @@ async def test_aliased_state_survives_workflow_runs(restore_context: bool) -> No
     assert await workflow.run(ctx=context) == {"document_id": "doc-42", "num_runs": 2}
 
 
+@pytest.mark.parametrize("parent_by_alias", [False, True])
+@pytest.mark.parametrize("child_by_alias", [False, True])
+def test_parent_state_merge_preserves_aliased_fields(
+    parent_by_alias: bool, child_by_alias: bool
+) -> None:
+    class ParentState(AliasedState):
+        model_config = ConfigDict(serialize_by_alias=parent_by_alias)
+
+    class ChildState(ParentState):
+        model_config = ConfigDict(serialize_by_alias=child_by_alias)
+        completed_steps: int = 7
+
+    result = merge_state(
+        ChildState.model_validate({"documentId": "doc-old"}),
+        ParentState.model_validate({"documentId": "doc-new"}),
+    )
+
+    assert isinstance(result, ChildState)
+    assert result.document_id == "doc-new"
+    assert result.completed_steps == 7
+
+
 class ChildAliasedState(AliasedState):
+    model_config = ConfigDict(serialize_by_alias=True)
     completed_steps: int = 0
 
 
@@ -105,7 +129,7 @@ class ParentUpdateWorkflow(Workflow):
         return StopEvent(result=await ctx.store.get_state())
 
 
-async def test_parent_state_update_preserves_aliased_fields() -> None:
+async def test_parent_state_update_with_mixed_alias_serialization() -> None:
     result = await ParentUpdateWorkflow().run()
 
     assert isinstance(result, ChildAliasedState)
