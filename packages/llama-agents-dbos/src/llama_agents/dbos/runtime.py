@@ -380,6 +380,7 @@ class DBOSRuntime(Runtime):
         self._registered: dict[int, RegisteredWorkflow] = {}  # keyed by id(workflow)
 
         self._dbos_launched = False
+        self._destroy_task: asyncio.Task[None] | None = None
         # Signaled once DBOS is launched and config (engine, schema, etc.) is
         # resolved.  Recovery workflows on DBOS's background loop may call
         # get_internal_adapter before our launch() method returns; this event
@@ -850,6 +851,8 @@ class DBOSRuntime(Runtime):
 
     async def _prepare_launch(self, *, start_lease_watch: bool) -> None:
         """Run the async setup required before calling DBOS.launch()."""
+        if self._destroy_task is not None:
+            await asyncio.shield(self._destroy_task)
         if self._dbos_launched:
             return  # Already launched
 
@@ -1029,6 +1032,8 @@ class DBOSRuntime(Runtime):
         assert self._lease_manager is not None
         await self._lease_manager.lease_lost_event.wait()
         logger.critical("Executor lease lost — shutting down runtime")
+        # Teardown must not cancel and join the watcher that is awaiting it.
+        self._lease_watch_task = None
         await self.destroy()
 
     async def destroy(self, destroy_dbos: bool = True) -> None:
@@ -1039,9 +1044,29 @@ class DBOSRuntime(Runtime):
                 Set to False when DBOS lifecycle is managed externally
                 (e.g., shared across multiple runtimes in tests).
         """
+        if self._destroy_task is not None:
+            await asyncio.shield(self._destroy_task)
+            return
         if not self._dbos_launched:
             return  # Already destroyed or never launched
 
+        task = asyncio.create_task(self._destroy(destroy_dbos))
+        self._destroy_task = task
+        try:
+            # A caller may reinitialize the singleton as soon as this exits.
+            cancellation: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            task.result()
+            if cancellation is not None:
+                raise cancellation
+        finally:
+            self._destroy_task = None
+
+    async def _destroy(self, destroy_dbos: bool) -> None:
         # Cancel lease watcher first to avoid re-entrant destroy
         if self._lease_watch_task is not None:
             self._lease_watch_task.cancel()
@@ -1092,7 +1117,8 @@ class DBOSRuntime(Runtime):
         if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         if destroy_dbos:
-            DBOS.destroy()
+            # DBOS may synchronously wait for timeout tasks on the launch loop.
+            await asyncio.to_thread(DBOS.destroy)
 
 
 _IO_STREAM_PUBLISHED_EVENTS_NAME = "published_events"
