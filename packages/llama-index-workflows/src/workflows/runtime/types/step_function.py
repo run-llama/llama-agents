@@ -177,7 +177,9 @@ def as_step_worker_function(
         bound_events: dict[str, Event] | None = None,
         retry: RetryAttempt = RetryAttempt(),
     ) -> list[StepWorkerOutput]:
+        # Inline imports break the context -> handler -> runtime -> step_function cycle.
         from workflows.context.context import Context
+        from workflows.context.internal_context import InternalContext
 
         internal_context = Context._create_internal(workflow=workflow)
         returns = Returns(return_values=[])
@@ -364,6 +366,10 @@ def as_step_worker_function(
             await internal_context._finalize_step()
             # Include sends so runtimes that cache results can replay them.
             return [*returns.return_values, *step_ctx.sends.entries]
+        except BaseException:
+            if isinstance(internal_context._face, InternalContext):
+                internal_context._face.cancel_background_tasks()
+            raise
         finally:
             step_ctx.sends.closed = True
             try:
