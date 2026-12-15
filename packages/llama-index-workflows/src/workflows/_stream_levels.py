@@ -30,6 +30,16 @@ def event_types(types: Iterable[Any]) -> list[type[Event]]:
     return [t for t in types if isinstance(t, type) and issubclass(t, Event)]
 
 
+def _list_seeds(cfg: StepConfig) -> Iterable[Any]:
+    """Event types a fan-out step emits into the child stream it opens.
+
+    Bare union members (``-> list[A] | B`` -> ``B``) dispatch at the enclosing
+    level instead, so they are not stream members. Configs built without
+    ``list_return_types`` fall back to every return type.
+    """
+    return cfg.list_return_types or cfg.return_types
+
+
 def same_level_types(
     steps: dict[str, StepConfig],
     seed_types: Iterable[Any],
@@ -57,7 +67,7 @@ def same_level_types(
         its contribution collapses recursively instead of injecting its raw
         member types at this level.
         """
-        child = walk(steps[producer].return_types, guard | {producer})
+        child = walk(_list_seeds(steps[producer]), guard | {producer})
         out: set[type[Event]] = set()
         for collect_name, collect_event_types in collects.items():
             collect_cfg = steps[collect_name]
@@ -71,6 +81,7 @@ def same_level_types(
             ):
                 continue
             if collect_cfg.is_fan_out:
+                out |= set(event_types(collect_cfg.bare_return_types))
                 if collect_name not in guard:
                     out |= collapsed_outputs(collect_name, guard | {collect_name})
             else:
@@ -95,6 +106,8 @@ def same_level_types(
                 if cfg.collection_param is not None:
                     continue
                 if cfg.is_fan_out:
+                    # A bare union member is ordinary dispatch at this level.
+                    frontier.extend(event_types(cfg.bare_return_types))
                     if name in guard:
                         continue
                     frontier.extend(collapsed_outputs(name, guard))
@@ -110,7 +123,7 @@ def stream_level_types_by_producer(
 ) -> dict[str, set[type[Event]]]:
     """Event types produced inside each returned-list producer's stream level."""
     return {
-        name: same_level_types(steps, cfg.return_types, frozenset({name}))
+        name: same_level_types(steps, _list_seeds(cfg), frozenset({name}))
         for name, cfg in steps.items()
         if cfg.is_fan_out
     }
