@@ -85,6 +85,12 @@ You can read more in the [example notebook.](https://github.com/run-llama/llama-
 
 To configure export to Opik, use the OpenTelemetry setup above and point your exporter to Opik's OTLP endpoint. See the [Opik OpenTelemetry Python SDK guide](https://www.comet.com/docs/opik/integrations/opentelemetry-python-sdk).
 
+### Oodle
+
+[Oodle](https://oodle.ai) is observability built for agents. It receives workflow traces through the OpenTelemetry setup above.
+
+To configure export to Oodle, use that setup with an OTLP HTTP span exporter. Point it at your Oodle OTLP endpoint and send your API key and instance ID in the `X-API-KEY` and `X-OODLE-INSTANCE` headers. See the [Oodle LlamaIndex guide](https://docs.oodle.ai/integrations/agent-observability/llamaindex).
+
 ## Custom Spans and Events
 
 You can define custom spans and events using the LlamaIndex dispatcher to add fine-grained tracing to your code:
