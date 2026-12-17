@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 LlamaIndex Inc.
 
+from __future__ import annotations
+
 import asyncio
 import json
+from contextlib import aclosing
 from typing import AsyncGenerator
 
 import pytest
@@ -51,6 +54,27 @@ async def test_consume_only_once() -> None:
     ):
         async for _ in handler.stream_events():
             pass
+
+    await handler
+
+
+@pytest.mark.asyncio
+async def test_stream_is_consumed_when_stop_event_is_delivered() -> None:
+    handler = StreamingWorkflow().run()
+
+    async with aclosing(handler.stream_events()) as stream:
+        async for event in stream:
+            if isinstance(event, StopEvent):
+                break
+        else:
+            pytest.fail("The workflow did not stream a StopEvent")
+
+        async with aclosing(handler.stream_events()) as second_stream:
+            with pytest.raises(
+                WorkflowRuntimeError,
+                match="All the streamed events have already been consumed.",
+            ):
+                await asyncio.wait_for(anext(second_stream), timeout=1)
 
     await handler
 

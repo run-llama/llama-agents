@@ -155,10 +155,12 @@ class WorkflowHandler(Awaitable[RunResultT]):
         async for ev in self.ctx.stream_events():
             if isinstance(ev, InternalDispatchEvent) and not expose_internal:
                 continue
+            is_terminal = isinstance(ev, StopEvent)
+            if is_terminal:
+                self._all_events_consumed = True
             yield ev
 
-            if isinstance(ev, StopEvent):
-                self._all_events_consumed = True
+            if is_terminal:
                 break
 
     def done(self) -> bool:
