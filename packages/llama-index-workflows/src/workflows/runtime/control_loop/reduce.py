@@ -779,12 +779,18 @@ def _rerun_for_stale_collect_buffer(
     re-run command (and refreshes the execution's snapshot), or None when the
     snapshot is still current.
     """
-    stale_firing = any(
-        isinstance(r, DeleteCollectedEvent)
+    stale_collect = any(
+        (
+            isinstance(r, DeleteCollectedEvent)
+            or (
+                isinstance(r, AddCollectedEvent)
+                and getattr(r, "call_index", None) is not None
+            )
+        )
         and _collect_buffer_diverged(worker_state, this_execution, r.event_id)
         for r in tick.result
     )
-    if not stale_firing:
+    if not stale_collect:
         return None
     _refresh_collect_snapshot(worker_state, this_execution)
     invocation_id = _start_rerun(broker, path, this_execution)
@@ -904,9 +910,12 @@ def _apply_step_result(
         snapshot_events = this_execution.shared_state.collected_events.get(
             result.event_id, []
         )
-        # Schedule one rerun per batch. Later writes append to the buffer.
-        if acc.rerun_invocation_id is None and len(collected_events) > len(
-            snapshot_events
+        # Older journals retry individual adds on growth. Generation-checked
+        # invocations are retried as a whole before applying any step results.
+        if (
+            getattr(result, "call_index", None) is None
+            and acc.rerun_invocation_id is None
+            and len(collected_events) > len(snapshot_events)
         ):
             # rerun it, and don't append now to ensure serializability
             # updating the run state
@@ -929,12 +938,19 @@ def _apply_step_result(
             state.workers[step_id].bump_collect_generation(result.event_id)
     elif isinstance(result, DeleteCollectedEvent):
         if did_complete_step:  # allow retries to grab the events
-            # indicates that a run has successfully collected its events, and they can be deleted from the collected events state
-            if (
-                state.workers[step_id].collected_events.pop(result.event_id, None)
-                is not None
-            ):
-                state.workers[step_id].bump_collect_generation(result.event_id)
+            buffered = worker_state.collected_events.pop(result.event_id, None)
+            if buffered is not None:
+                remaining = []
+                consumed_indices = getattr(result, "consumed_indices", None)
+                if consumed_indices is not None:
+                    consumed = set(consumed_indices)
+                    remaining = [e for i, e in enumerate(buffered) if i not in consumed]
+                unconsumed_event = getattr(result, "unconsumed_event", None)
+                if unconsumed_event is not None:
+                    remaining.append(unconsumed_event)
+                if remaining:
+                    worker_state.collected_events[result.event_id] = remaining
+                worker_state.bump_collect_generation(result.event_id)
     elif isinstance(result, AddWaiter):
         # indicates that a run has added a waiter to the collected waiters state
         existing = next(
@@ -1229,6 +1245,20 @@ def _process_step_result_tick(
     # Record pending sends before a rerun replaces the invocation ID.
     _settle_sends(broker, tick, this_execution)
 
+    if any(isinstance(r, StepWorkerFailed) for r in tick.result):
+        # The retry policy handles a failed invocation. A buffer write made
+        # against stale state must not count as a contribution on its retry.
+        results = [
+            r
+            for r in tick.result
+            if not (
+                isinstance(r, AddCollectedEvent)
+                and getattr(r, "call_index", None) is not None
+                and _collect_buffer_diverged(worker_state, this_execution, r.event_id)
+            )
+        ]
+        tick = tick.model_copy(update={"result": results})
+
     rerun = _rerun_for_stale_collect_buffer(
         tick, broker, path, worker_state, this_execution
     )
@@ -1264,6 +1294,27 @@ def _process_step_result_tick(
             did_complete_step=did_complete_step,
             run_id=run_id,
         )
+
+    work_item_id = this_execution.work_item_id
+    if work_item_id is not None and acc.step_no_longer_in_progress:
+        will_resume = any(isinstance(r, AddWaiter) for r in tick.result) or (
+            acc.redelivery_scheduled
+            and any(a.work_item_id == work_item_id for a in worker_state.queue)
+        )
+        if will_resume:
+            # Other workers may consume these events while this item waits.
+            # Remember the calls, independently of the current buffer contents.
+            for result in tick.result:
+                if isinstance(result, AddCollectedEvent):
+                    call_index = getattr(result, "call_index", None)
+                    if call_index is None:
+                        worker_state.collect_receipts[work_item_id] = None
+                        break
+                    prior = worker_state.collect_receipts.setdefault(work_item_id, [])
+                    if prior is not None:
+                        prior.append((result.event_id, call_index))
+        else:
+            worker_state.collect_receipts.pop(work_item_id, None)
 
     acc.commands.extend(
         _resolve_work_item_in_stream(tick, broker, path, scope, acc, now_seconds)
@@ -1390,6 +1441,7 @@ def _add_or_enqueue_event(
             scope_path=event.scope_path,
             work_item_id=event.work_item_id,
             invocation_id=invocation_id,
+            prior_collect_calls=state.prior_collect_calls(event.work_item_id),
         )
         state.in_progress.append(
             InProgressState(

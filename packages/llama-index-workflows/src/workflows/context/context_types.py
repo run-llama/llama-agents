@@ -183,6 +183,9 @@ class SerializedStepWorkerState(BaseModel):
     collected_events: dict[str, list[str]] = Field(default_factory=dict)
     # Each append or clear bumps the buffer counter.
     collect_generations: dict[str, int] = Field(default_factory=dict)
+    # Missing on older snapshots. A null entry is an older work item whose
+    # previous collect calls cannot be reconstructed.
+    collect_receipts: dict[str, list[tuple[str, int]] | None] | None = None
     # Pending static multi-parameter fan-in events.
     static_collect_events: list[str] = Field(default_factory=list)
     # Active waiters created by ctx.wait_for_event()

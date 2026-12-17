@@ -104,6 +104,211 @@ async def test_collect_events() -> None:
     assert r.result == [ev1, ev2]
 
 
+class BatchBoundary(Event):
+    done: bool
+
+
+class Advance(InputRequiredEvent):
+    label: str
+
+
+class CollectionProgress(Event):
+    label: str
+    matched: bool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True], ids=["live", "restored"])
+async def test_collect_events_keeps_surplus_for_the_next_batch(restore: bool) -> None:
+    class BufferedWorkflow(Workflow):
+        @step
+        async def begin(
+            self, ctx: Context, ev: StartEvent
+        ) -> OneTestEvent | AnotherTestEvent | BatchBoundary | None:
+            for label in ("a1", "a2", "a1", "a4"):
+                ctx.send_event(OneTestEvent(test_param=label))
+            ctx.send_event(BatchBoundary(done=False))
+            return None
+
+        @step(num_workers=1)
+        async def collect(
+            self, ctx: Context, ev: OneTestEvent | AnotherTestEvent | BatchBoundary
+        ) -> StopEvent | None:
+            if isinstance(ev, BatchBoundary):
+                if ev.done:
+                    return StopEvent(result=await ctx.store.get("groups", default=[]))
+                ctx.write_event_to_stream(ev)
+                return None
+            group = ctx.collect_events(
+                ev, [OneTestEvent, AnotherTestEvent, OneTestEvent]
+            )
+            if group is not None:
+                first, middle, last = group
+                groups = await ctx.store.get("groups", default=[])
+                groups.append(
+                    [first.test_param, middle.another_test_param, last.test_param]
+                )
+                await ctx.store.set("groups", groups)
+            return None
+
+    workflow = BufferedWorkflow(timeout=5)
+    handler = workflow.run()
+    async for event in handler.stream_events():
+        if isinstance(event, BatchBoundary):
+            break
+    assert handler.ctx is not None
+    if restore:
+        snapshot = json.loads(json.dumps(handler.ctx.to_dict()))
+        await handler.cancel_run()
+        handler = workflow.run(ctx=Context.from_dict(workflow, snapshot))
+    assert handler.ctx is not None
+    for label in ("b1", "b2"):
+        handler.ctx.send_event(AnotherTestEvent(another_test_param=label))
+    handler.ctx.send_event(BatchBoundary(done=True))
+    assert await handler == [["a1", "b1", "a2"], ["a1", "b2", "a4"]]
+
+
+@pytest.mark.asyncio
+async def test_collect_events_rechecks_a_delayed_event_after_batches_are_consumed() -> (
+    None
+):
+    release = asyncio.Event()
+    delayed = asyncio.Event()
+    delayed_results: list[bool] = []
+
+    class OverlapWorkflow(Workflow):
+        @step
+        async def begin(
+            self, ev: StartEvent
+        ) -> OneTestEvent | AnotherTestEvent | LastEvent:
+            return OneTestEvent(test_param="a1")
+
+        @step(num_workers=2)
+        async def collect(
+            self, ctx: Context, ev: OneTestEvent | AnotherTestEvent | LastEvent
+        ) -> CollectionProgress | StopEvent:
+            if isinstance(ev, LastEvent):
+                return StopEvent(result=await ctx.store.get("pairs", default=[]))
+            label = (
+                ev.test_param if isinstance(ev, OneTestEvent) else ev.another_test_param
+            )
+            if label == "a3":
+                delayed.set()
+                await release.wait()
+            pair = ctx.collect_events(ev, [OneTestEvent, AnotherTestEvent])
+            if pair is not None:
+                pairs = await ctx.store.get("pairs", default=[])
+                pairs.append([pair[0].test_param, pair[1].another_test_param])
+                await ctx.store.set("pairs", pairs)
+            return CollectionProgress(label=label, matched=pair is not None)
+
+        @step(num_workers=1)
+        async def observe(self, ev: CollectionProgress) -> Advance | None:
+            if ev.label == "a3":
+                delayed_results.append(ev.matched)
+                if not ev.matched:
+                    return None
+            return Advance(label=ev.label)
+
+    handler = OverlapWorkflow(timeout=5).run()
+    assert handler.ctx is not None
+    async for event in handler.stream_events():
+        if not isinstance(event, Advance):
+            continue
+        if event.label == "a1":
+            handler.ctx.send_event(OneTestEvent(test_param="a2"))
+        elif event.label == "a2":
+            handler.ctx.send_event(OneTestEvent(test_param="a3"))
+            await asyncio.wait_for(delayed.wait(), timeout=5)
+            handler.ctx.send_event(AnotherTestEvent(another_test_param="b1"))
+        elif event.label == "b1":
+            handler.ctx.send_event(AnotherTestEvent(another_test_param="b2"))
+        elif event.label == "b2":
+            handler.ctx.send_event(AnotherTestEvent(another_test_param="b3"))
+        elif event.label == "b3":
+            release.set()
+        elif event.label == "a3":
+            handler.ctx.send_event(LastEvent())
+            break
+    assert await handler == [["a1", "b1"], ["a2", "b2"], ["a3", "b3"]]
+    assert delayed_results == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["retry", "wait", "wait_for_pair", "legacy_wait"])
+async def test_collect_events_buffers_a_redelivered_input_once(mode: str) -> None:
+    attempts = 0
+    pairs = []
+
+    class RetryWorkflow(Workflow):
+        @step
+        async def begin(
+            self, ev: StartEvent
+        ) -> OneTestEvent | AnotherTestEvent | LastEvent:
+            return OneTestEvent(test_param="a1")
+
+        @step(
+            num_workers=1,
+            retry_policy=retry_policy(stop=stop_after_attempt(2), wait=wait_fixed(0)),
+        )
+        async def collect(
+            self, ctx: Context, ev: OneTestEvent | AnotherTestEvent | LastEvent
+        ) -> Advance | StopEvent | None:
+            nonlocal attempts
+            if isinstance(ev, LastEvent):
+                return StopEvent(result=pairs)
+            pair = ctx.collect_events(ev, [OneTestEvent, AnotherTestEvent])
+            if isinstance(ev, OneTestEvent):
+                attempts += 1
+                if mode != "retry":
+                    await ctx.wait_for_event(
+                        HumanResponseEvent,
+                        waiter_id="approval",
+                        waiter_event=Advance(label="waiting"),
+                    )
+                elif attempts == 1:
+                    raise ValueError("transient failure after collecting")
+                return Advance(label="a1")
+            if pair is not None:
+                pairs.append([pair[0].test_param, pair[1].another_test_param])
+                if mode == "wait_for_pair" and ev.another_test_param == "b1":
+                    ctx.send_event(HumanResponseEvent())
+            return None
+
+    workflow = RetryWorkflow(timeout=5)
+    handler = workflow.run()
+    if mode == "legacy_wait":
+        async for event in handler.stream_events():
+            if isinstance(event, Advance) and event.label == "waiting":
+                break
+        assert handler.ctx is not None
+        snapshot = json.loads(json.dumps(handler.ctx.to_dict()))
+        worker = snapshot["workers"]["collect"]
+        del worker["collect_receipts"]
+        del worker["collected_waiters"][0]["work_item_id"]
+        await handler.cancel_run()
+        handler = workflow.run(ctx=Context.from_dict(workflow, snapshot))
+        assert handler.ctx is not None
+        handler.ctx.send_event(HumanResponseEvent())
+
+    async for event in handler.stream_events():
+        if isinstance(event, Advance):
+            assert handler.ctx is not None
+            if event.label == "waiting":
+                if mode == "wait_for_pair":
+                    handler.ctx.send_event(AnotherTestEvent(another_test_param="b1"))
+                else:
+                    handler.ctx.send_event(HumanResponseEvent())
+                continue
+            if mode != "wait_for_pair":
+                handler.ctx.send_event(AnotherTestEvent(another_test_param="b1"))
+            handler.ctx.send_event(AnotherTestEvent(another_test_param="b2"))
+            handler.ctx.send_event(LastEvent())
+            break
+    assert await handler == [["a1", "b1"]]
+    assert attempts == 2
+
+
 @pytest.mark.asyncio
 async def test_collect_events_empty_expected_list() -> None:
     """

@@ -276,7 +276,10 @@ def test_step_worker_results(
     assert len(new_state.workers[TEST_STEP_ID].in_progress) == 0
 
 
-def test_step_worker_failed_with_retry(base_state: BrokerState) -> None:
+@pytest.mark.parametrize("stale_collect", [False, True])
+def test_step_worker_failed_with_retry(
+    base_state: BrokerState, stale_collect: bool
+) -> None:
     """Test that failures with retry policy re-queue a retry in state."""
     base_state.workers[TEST_STEP_ID].config.retry_policy = ConstantDelayRetryPolicy(
         maximum_attempts=3, delay=1.0
@@ -284,18 +287,26 @@ def test_step_worker_failed_with_retry(base_state: BrokerState) -> None:
     event = MyTestEvent(value=42)
     add_worker(base_state, event)
 
+    results: list[StepFunctionResult] = []
+    worker = base_state.workers[TEST_STEP_ID]
+    if stale_collect:
+        worker.collected_events["buf"] = [OtherEvent(data="arrived during execution")]
+        worker.bump_collect_generation("buf")
+        results.append(AddCollectedEvent(event_id="buf", event=event, call_index=0))
+    results.append(StepWorkerFailed(exception=ValueError("test"), failed_at=110.0))
     tick: TickStepResult = TickStepResult(
         step_id=StepId.root("test_step"),
         worker_id=0,
         invocation_id="worker-0",
         event=event,
-        result=[StepWorkerFailed(exception=ValueError("test"), failed_at=110.0)],
+        result=results,
     )
 
     new_state, commands = _process_step_result_tick(tick, base_state, now_seconds=110.0)
 
     # The retry lives in the worker queue with its eligibility time
     queue = new_state.workers[TEST_STEP_ID].queue
+    assert new_state.workers[TEST_STEP_ID].collected_events == worker.collected_events
     assert len(queue) == 1
     assert queue[0].attempts == 1
     assert queue[0].not_before == 111.0

@@ -6,8 +6,9 @@ import asyncio
 import json
 import logging
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Coroutine, Generic, TypeVar, cast
 
 from workflows.context.context_types import MODEL_T
@@ -164,27 +165,57 @@ class InternalContext(Generic[MODEL_T]):
         buffer_id = buffer_id or "default"
         collected_events = step_ctx.state.collected_events.get(buffer_id, [])
 
-        remaining_event_types = Counter(expected) - Counter(
-            [type(e) for e in collected_events]
-        )
-
-        if remaining_event_types != Counter([type(ev)]):
-            if type(ev) in remaining_event_types:
-                step_ctx.returns.return_values.append(
-                    AddCollectedEvent(event_id=buffer_id, event=ev)
-                )
+        needed = Counter(expected)
+        if type(ev) not in needed:
             return None
 
-        total = []
-        by_type: dict[type[Event], list[Event]] = defaultdict(list)
-        for e in collected_events + [ev]:
-            by_type[type(e)].append(e)
-        # order by expected type
-        for e_type in expected:
-            total.append(by_type[e_type].pop(0))
-        # Clear the collected events when the step is complete
-        step_ctx.returns.return_values.append(DeleteCollectedEvent(event_id=buffer_id))
-        return total
+        call_index = step_ctx.returns.collect_call_counts.get(buffer_id, 0)
+        step_ctx.returns.collect_call_counts[buffer_id] = call_index + 1
+        prior = step_ctx.state.prior_collect_calls
+        if prior is None:
+            # Old snapshots have no call identities. Re-enter with the old
+            # per-type quota for this delivery, as the old collector would.
+            if (
+                sum(type(event) is type(ev) for event in collected_events)
+                >= needed[type(ev)]
+            ):
+                return None
+        elif (buffer_id, call_index) in prior:
+            return None
+
+        by_type: dict[type[Event], deque[Event]] = defaultdict(deque)
+        consumed: list[int] = []
+        for index, pending in enumerate(chain(collected_events, (ev,))):
+            event_type = type(pending)
+            if needed[event_type]:
+                needed[event_type] -= 1
+                by_type[event_type].append(pending)
+                consumed.append(index)
+                if len(consumed) == len(expected):
+                    break
+
+        if len(consumed) < len(expected):
+            step_ctx.returns.return_values.append(
+                AddCollectedEvent(event_id=buffer_id, event=ev, call_index=call_index)
+            )
+            return None
+
+        # The arriving event is not yet in the worker's buffer. A change in
+        # expected types can fill this group entirely from earlier arrivals.
+        unconsumed_event = ev
+        if consumed[-1] == len(collected_events):
+            consumed.pop()
+            unconsumed_event = None
+        step_ctx.returns.return_values.append(
+            DeleteCollectedEvent(
+                event_id=buffer_id,
+                consumed_indices=consumed
+                if len(consumed) < len(collected_events)
+                else None,
+                unconsumed_event=unconsumed_event,
+            )
+        )
+        return [by_type[event_type].popleft() for event_type in expected]
 
     def send_event(self, message: Event, step: str | None = None) -> None:
         """Send an event to trigger another step."""
