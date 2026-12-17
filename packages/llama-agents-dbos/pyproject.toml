@@ -23,7 +23,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-  "dbos>=2.18.0",
+  "dbos>=2.18.0,<3",
   "llama-agents-server[asyncpg]>=0.5.1",
   "llama-index-workflows>=2.21.0,<3.0.0"
 ]
