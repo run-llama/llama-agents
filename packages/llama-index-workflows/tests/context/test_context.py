@@ -447,6 +447,48 @@ async def test_to_dict_after_stream_events_break() -> None:
     await handler.cancel_run()
 
 
+class ListenEvent(Event):
+    pass
+
+
+class RelayEvent(Event):
+    hops: int = 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "expected_hops"), [("relay", 1), ("listen", 0), (None, 0)]
+)
+async def test_waiter_respects_send_event_target(
+    target: str | None, expected_hops: int
+) -> None:
+    class RelayWorkflow(Workflow):
+        @step
+        async def listen(self, ctx: Context, ev: ListenEvent | RelayEvent) -> StopEvent:
+            assert isinstance(ev, ListenEvent)
+            received = await ctx.wait_for_event(
+                RelayEvent, waiter_event=InputRequiredEvent()
+            )
+            return StopEvent(result=received.hops)
+
+        @step
+        async def relay(
+            self, ev: StartEvent | RelayEvent
+        ) -> ListenEvent | RelayEvent | None:
+            if isinstance(ev, StartEvent):
+                return ListenEvent()
+            if ev.hops == 0:
+                return RelayEvent(hops=ev.hops + 1)
+            return None
+
+    handler = RelayWorkflow(timeout=2).run()
+    async for event in handler.stream_events():
+        if isinstance(event, InputRequiredEvent):
+            handler.ctx.send_event(RelayEvent(), step=target)
+
+    assert await handler == expected_hops
+
+
 class NamedResponseEvent(HumanResponseEvent):
     response: str
 

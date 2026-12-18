@@ -1514,6 +1514,8 @@ def _resolve_waiters(
     commands: list[WorkflowCommand] = []
     waiter_resolved_steps: set[StepId] = set()
     for step_id, step_config in state.config.steps.items():
+        if tick.step_id is not None and tick.step_id != step_id:
+            continue
         wait_conditions = state.workers[step_id].collected_waiters
         for wait_condition in wait_conditions:
             is_match = event_matches(
