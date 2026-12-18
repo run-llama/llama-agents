@@ -414,9 +414,11 @@ class AddWaiter(BaseModel, Generic[EventType]):
     @classmethod
     def _validate(cls, data: Any, handler: Any) -> AddWaiter:
         if isinstance(data, dict):
-            # Strip has_requirements before validation (it's computed)
+            # requirements are not serialized, so has_requirements is the only
+            # record that the waiter had them. Keep it through validation so a
+            # replayed tick can re-ping the step for them.
             data = dict(data)
-            data.pop("has_requirements", None)
+            data["has_requirements"] = bool(data.get("has_requirements", False))
         return handler(data)
 
 
