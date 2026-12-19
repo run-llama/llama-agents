@@ -70,7 +70,7 @@ class CodeRepoStorage(S3ObjectStorage):
                 return None
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
-        except Exception:
+        except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
 
