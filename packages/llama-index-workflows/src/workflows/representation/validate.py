@@ -604,8 +604,27 @@ def _validate_multi_slot_levels(
 
     errors: list[str] = []
     for step_name, slots in multi_slot.items():
-        slot_types = {slot_type for _, slot_type in slots or []}
-        if any(slot_types <= level_types for level_types in levels.values()):
+        allow_subclasses = steps[step_name].accept_event_subclasses
+
+        def _slot_in_level(
+            slot_type: type,
+            level_types: set[type[Event]],
+            *,
+            _allow: bool = allow_subclasses,
+        ) -> bool:
+            return any(
+                type_matches(
+                    produced,
+                    slot_type,
+                    allow_subclasses=_allow and not is_subclass(produced, StopEvent),
+                )
+                for produced in level_types
+            )
+
+        if any(
+            all(_slot_in_level(slot_type, level_types) for _, slot_type in slots or [])
+            for level_types in levels.values()
+        ):
             continue
         slot_levels = "; ".join(
             f"'{param_name}' ({slot_type.__name__}) is produced at "
@@ -614,7 +633,7 @@ def _validate_multi_slot_levels(
                     sorted(
                         level_name
                         for level_name, level_types in levels.items()
-                        if slot_type in level_types
+                        if _slot_in_level(slot_type, level_types)
                     )
                 )
                 or "no level"

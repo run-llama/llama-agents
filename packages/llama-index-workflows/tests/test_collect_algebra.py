@@ -633,3 +633,185 @@ def test_mixed_level_multi_slot_join_rejected_at_init() -> None:
                 return StopEvent(result=(a.n, b.n))
 
         WF()._validate()
+
+
+@pytest.mark.asyncio
+async def test_multi_slot_join_accepts_subclasses_at_top_level() -> None:
+    """Multi-slot level validation honors accept_event_subclasses=True when producers return concrete subclasses."""
+
+    class BaseA(Event):
+        n: int
+
+    class SubA(BaseA):
+        pass
+
+    class BaseB(Event):
+        n: int
+
+    class SubB(BaseB):
+        pass
+
+    class WF(Workflow):
+        @step
+        async def produce_a(self, ev: StartEvent) -> SubA:
+            return SubA(n=10)
+
+        @step
+        async def produce_b(self, ev: StartEvent) -> SubB:
+            return SubB(n=20)
+
+        @step(accept_event_subclasses=True)
+        async def pair(self, a: BaseA, b: BaseB) -> StopEvent:
+            return StopEvent(result=(a.n, b.n))
+
+    wf = WF(timeout=5)
+    wf._validate()
+    result = await _run(wf)
+    assert result == (10, 20)
+
+
+@pytest.mark.asyncio
+async def test_multi_slot_join_accepts_subclasses_in_fan_out_stream() -> None:
+    """Multi-slot level validation honors accept_event_subclasses=True inside a fan-out stream."""
+
+    class BaseA(Event):
+        n: int
+
+    class SubA(BaseA):
+        pass
+
+    class BaseB(Event):
+        n: int
+
+    class SubB(BaseB):
+        pass
+
+    class Joined(Event):
+        total: int
+
+    class WF(Workflow):
+        @step
+        async def fan(self, ev: StartEvent) -> list[Task]:
+            return [Task(n=1), Task(n=2)]
+
+        @step
+        async def make_a(self, ev: Task) -> SubA:
+            return SubA(n=ev.n)
+
+        @step
+        async def make_b(self, ev: Task) -> SubB:
+            return SubB(n=ev.n * 10)
+
+        @step(accept_event_subclasses=True)
+        async def pair(self, a: BaseA, b: BaseB) -> Joined:
+            return Joined(total=a.n + b.n)
+
+        @step
+        async def finish(self, events: list[Joined]) -> StopEvent:
+            return StopEvent(result=sorted(e.total for e in events))
+
+    wf = WF(timeout=5)
+    wf._validate()
+    result = await _run(wf)
+    assert result == [11, 22]
+
+
+def test_mixed_level_multi_slot_join_with_subclasses_reports_actual_levels() -> None:
+    """Mixed-level joins with accept_event_subclasses=True still fail and report each slot's matching level."""
+
+    class BaseA(Event):
+        n: int
+
+    class SubA(BaseA):
+        pass
+
+    class BaseB(Event):
+        n: int
+
+    class SubB(BaseB):
+        pass
+
+    class WF(Workflow):
+        @step
+        async def fan(self, ev: StartEvent) -> list[Task]:
+            return [Task(n=0)]
+
+        @step
+        async def work(self, ev: Task) -> SubA:
+            return SubA(n=ev.n)
+
+        @step
+        async def top(self, ev: StartEvent) -> SubB:
+            return SubB(n=1)
+
+        @step(accept_event_subclasses=True)
+        async def pair(self, a: BaseA, b: BaseB) -> StopEvent:
+            return StopEvent(result=(a.n, b.n))
+
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        WF()._validate()
+
+    msg = str(exc_info.value)
+    assert "common stream level" in msg
+    assert "'a' (BaseA) is produced at the stream of step 'fan'" in msg
+    assert "'b' (BaseB) is produced at the top level" in msg
+
+
+def test_multi_slot_join_rejects_subclasses_when_flag_is_false() -> None:
+    """Without accept_event_subclasses=True, subclass producers do not satisfy base slots."""
+
+    class BaseA(Event):
+        n: int
+
+    class SubA(BaseA):
+        pass
+
+    class BaseB(Event):
+        n: int
+
+    class WF(Workflow):
+        @step
+        async def produce_a(self, ev: StartEvent) -> SubA:
+            return SubA(n=1)
+
+        @step
+        async def produce_b(self, ev: StartEvent) -> BaseB:
+            return BaseB(n=2)
+
+        @step
+        async def pair(self, a: BaseA, b: BaseB) -> StopEvent:
+            return StopEvent(result=(a.n, b.n))
+
+    with pytest.raises(WorkflowValidationError, match="common stream level"):
+        WF()._validate()
+
+
+def test_multi_slot_join_with_subclasses_does_not_match_stop_event() -> None:
+    """StopEvent terminates the run and must not satisfy a base-class slot in a stream."""
+
+    class MarkerEvent(Event):
+        pass
+
+    class MarkedStop(StopEvent, MarkerEvent):
+        pass
+
+    class WF(Workflow):
+        @step
+        async def fan(self, ev: StartEvent) -> list[Task]:
+            return [Task(n=0)]
+
+        @step
+        async def stop_in_stream(self, ev: Task) -> MarkedStop:
+            return MarkedStop()
+
+        @step(accept_event_subclasses=True)
+        async def pair(self, marker: MarkerEvent, task: Task) -> MarkedStop:
+            return MarkedStop()
+
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        WF()._validate()
+
+    msg = str(exc_info.value)
+    assert "common stream level" in msg
+    assert "'marker' (MarkerEvent) is produced at no level" in msg
+    assert "'task' (Task) is produced at the stream of step 'fan'" in msg
