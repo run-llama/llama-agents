@@ -406,17 +406,14 @@ class AddWaiter(BaseModel, Generic[EventType]):
     def _serialize(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         # Always serialize requirements as {} and record whether they existed
-        data["has_requirements"] = bool(self.requirements)
+        data["has_requirements"] = bool(self.requirements) or self.has_requirements
         data["requirements"] = {}
+
         return data
 
     @model_validator(mode="wrap")  # type: ignore[ty:invalid-argument-type]
     @classmethod
     def _validate(cls, data: Any, handler: Any) -> AddWaiter:
-        if isinstance(data, dict):
-            # Strip has_requirements before validation (it's computed)
-            data = dict(data)
-            data.pop("has_requirements", None)
         return handler(data)
 
 

@@ -9,7 +9,14 @@ from typing import Any
 
 import pytest
 from workflows import Context, Workflow, step
-from workflows.events import Event, StartEvent, StopEvent
+from workflows.events import (
+    Event,
+    InputRequiredEvent,
+    StartEvent,
+    StopEvent,
+    WorkflowIdleEvent,
+)
+from workflows.handler import WorkflowHandler
 from workflows.plugins.basic import BasicRuntime, JournalRecord
 
 
@@ -222,3 +229,101 @@ async def test_journal_reads_through_a_verbose_wrapper(runtime: BasicRuntime) ->
     records = await asyncio.wait_for(_collect(runtime, handler.run_id), timeout=5)
     assert records[0].seq == 0
     assert runtime.restore(wf, None, records).to_dict()["journal_seq"] == len(records)
+
+
+class WaitForA(Event):
+    pass
+
+
+class WaitForB(Event):
+    pass
+
+
+class JournalAnswer(Event):
+    name: str
+    value: int
+
+
+class JournalAnswerResult(Event):
+    name: str
+    value: int
+
+
+class RequirementsJournalWorkflow(Workflow):
+    @step
+    async def start(self, ctx: Context, ev: StartEvent) -> WaitForA | WaitForB | None:
+        ctx.send_event(WaitForA())
+        ctx.send_event(WaitForB())
+        return None
+
+    @step
+    async def wait_a(self, ctx: Context, ev: WaitForA) -> JournalAnswerResult:
+        answer = await ctx.wait_for_event(
+            JournalAnswer,
+            waiter_event=InputRequiredEvent(),
+            requirements={"name": "a"},
+        )
+        return JournalAnswerResult(name="a", value=answer.value)
+
+    @step
+    async def wait_b(self, ctx: Context, ev: WaitForB) -> JournalAnswerResult:
+        answer = await ctx.wait_for_event(
+            JournalAnswer,
+            waiter_event=InputRequiredEvent(),
+            requirements={"name": "b"},
+        )
+        return JournalAnswerResult(name="b", value=answer.value)
+
+    @step
+    async def finish(self, ctx: Context, ev: JournalAnswerResult) -> StopEvent | None:
+        results = ctx.collect_events(ev, [JournalAnswerResult, JournalAnswerResult])
+        if results is None:
+            return None
+        return StopEvent(
+            result=sorted((result.name, result.value) for result in results)
+        )
+
+
+@pytest.mark.asyncio
+async def test_journal_restore_preserves_waiter_requirements(
+    runtime: BasicRuntime,
+) -> None:
+    workflow = RequirementsJournalWorkflow(runtime=runtime)
+    handler = workflow.run()
+    reader = asyncio.create_task(_collect(runtime, handler.run_id))
+
+    async def wait_for_two_waiters(run_handler: WorkflowHandler) -> None:
+        count = 0
+        async for event in run_handler.stream_events():
+            if isinstance(event, InputRequiredEvent):
+                count += 1
+                if count == 2:
+                    return
+        raise AssertionError("Both waiters did not register")
+
+    await asyncio.wait_for(wait_for_two_waiters(handler), timeout=5)
+
+    assert handler.ctx is not None
+    snapshot = handler.ctx.to_dict()
+
+    await handler.cancel_run()
+    records = await asyncio.wait_for(reader, timeout=5)
+    records = [record for record in records if record.seq < snapshot["journal_seq"]]
+
+    restored_context = runtime.restore(workflow, None, records)
+    resumed = workflow.run(ctx=restored_context)
+
+    async def wait_until_idle(run_handler: WorkflowHandler) -> None:
+        async for event in run_handler.stream_events(expose_internal=True):
+            if isinstance(event, WorkflowIdleEvent):
+                return
+        raise AssertionError("Restored workflow did not become idle")
+
+    await asyncio.wait_for(wait_until_idle(resumed), timeout=5)
+
+    assert resumed.ctx is not None
+    resumed.ctx.send_event(JournalAnswer(name="a", value=1))
+    resumed.ctx.send_event(JournalAnswer(name="b", value=2))
+
+    result = await asyncio.wait_for(resumed, timeout=5)
+    assert result == [("a", 1), ("b", 2)]

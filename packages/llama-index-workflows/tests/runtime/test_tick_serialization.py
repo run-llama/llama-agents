@@ -340,6 +340,7 @@ def test_tick_step_result_with_add_waiter() -> None:
     assert r.waiter_event.value == "waiting"
     # Requirements are always {} after deserialization
     assert r.requirements == {}
+    assert r.has_requirements is True
     assert r.timeout == 60.0
     assert r.event_type is MyEvent
 
