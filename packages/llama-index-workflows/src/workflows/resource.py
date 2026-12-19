@@ -7,6 +7,7 @@ import functools
 import inspect
 import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import (
     Annotated,
@@ -398,27 +399,33 @@ class ResourceManager:
 
     def __init__(self) -> None:
         self.resources: dict[str, Any] = {}
-        self._resolving: list[str] = []  # Track resources being resolved in order
-        self._resolution_cache: dict[str, Any] = {}
-        self._resolution_depth = 0
+        self._resolving_var: ContextVar[tuple[str, ...]] = ContextVar(
+            f"resource_manager_resolving_{id(self)}",
+            default=(),
+        )
+        self._resolution_cache_var: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"resource_manager_cache_{id(self)}",
+            default=None,
+        )
 
     @contextmanager
     def resolution_scope(self) -> Iterator[None]:
         """Scope non-cached resolution values to a single dependency graph."""
-        self._resolution_depth += 1
-        try:
+        if self._resolution_cache_var.get() is None:
+            token = self._resolution_cache_var.set({})
+            try:
+                yield
+            finally:
+                self._resolution_cache_var.reset(token)
+        else:
             yield
-        finally:
-            self._resolution_depth -= 1
-            if self._resolution_depth == 0:
-                self._resolution_cache.clear()
 
     async def set(self, name: str, val: Any) -> None:
         """Register a resource instance under a name."""
         self.resources.update({name: val})
 
     async def get(self, resource: ResourceDescriptor) -> Any:
-        if self._resolution_depth == 0:
+        if self._resolution_cache_var.get() is None:
             with self.resolution_scope():
                 return await self._get(resource)
         return await self._get(resource)
@@ -428,28 +435,30 @@ class ResourceManager:
 
         Works with any ResourceDescriptor implementation (_Resource or _ResourceConfig).
         """
-        # Cycle detection
-        if resource.name in self._resolving:
-            chain = " -> ".join(self._resolving) + f" -> {resource.name}"
+        # Cycle detection (scoped per task via immutable tuple in ContextVar)
+        resolving = self._resolving_var.get()
+        if resource.name in resolving:
+            chain = " -> ".join(resolving) + f" -> {resource.name}"
             raise ValueError(f"Circular resource dependency detected: {chain}")
 
         # Check cache first (before marking as resolving)
         if resource.cache and resource.name in self.resources:
             return self.resources[resource.name]
-        if resource.name in self._resolution_cache:
-            return self._resolution_cache[resource.name]
+        resolution_cache = self._resolution_cache_var.get()
+        if resolution_cache is not None and resource.name in resolution_cache:
+            return resolution_cache[resource.name]
 
         # Mark as resolving for cycle detection
-        self._resolving.append(resource.name)
+        token = self._resolving_var.set((*resolving, resource.name))
         try:
             val = await resource.resolve(self)
             if resource.cache:
                 await self.set(resource.name, val)
-            self._resolution_cache[resource.name] = val
+            if resolution_cache is not None:
+                resolution_cache[resource.name] = val
             return val
         finally:
-            if resource.name in self._resolving:
-                self._resolving.remove(resource.name)
+            self._resolving_var.reset(token)
 
     def get_all(self) -> dict[str, Any]:
         """Return all materialized resources."""
