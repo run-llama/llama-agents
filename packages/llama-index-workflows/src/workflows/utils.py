@@ -58,6 +58,9 @@ class StepSignatureSpec(BaseModel):
     # A bare return of one of these types is ordinary dispatch; any other bare
     # event under a list-returning annotation is a runtime error.
     bare_return_types: list[Any] = []
+    # Element types of the list members of the return annotation
+    # (``-> list[A] | B`` -> [A]). Only these open a child stream.
+    list_return_types: list[Any] = []
 
 
 def inspect_signature(
@@ -193,6 +196,7 @@ def inspect_signature(
         collection_policy=collection_policy,
         is_fan_out=_is_fan_out_return(fn, localns=localns),
         bare_return_types=_bare_return_types(fn, localns=localns),
+        list_return_types=_list_return_types(fn, localns=localns),
     )
 
 
@@ -511,6 +515,36 @@ def _flatten_bare_members(hint: Any) -> list[Any]:
     if origin in _COLLECTION_RETURN_ORIGINS:
         return []
     return [hint]
+
+
+def _list_return_types(
+    func: Callable, localns: dict[str, Any] | None = None
+) -> list[Any]:
+    """Element event types of the ``list[E]`` members of the return annotation.
+
+    For ``-> list[A] | B`` this is ``[A]``; the bare member ``B`` is excluded
+    because it dispatches at the enclosing stream level.
+    """
+    type_hints = _resolve_type_hints(func, localns=localns)
+    return_hint = type_hints.get("return")
+    if return_hint is None:
+        return []
+    return _flatten_list_members(return_hint)
+
+
+def _flatten_list_members(hint: Any) -> list[Any]:
+    origin = get_origin(hint)
+    if origin in (Union, UnionType):
+        result: list[Any] = []
+        for arg in get_args(hint):
+            for t in _flatten_list_members(arg):
+                if t not in result:
+                    result.append(t)
+        return result
+    if origin in _COLLECTION_RETURN_ORIGINS:
+        args = get_args(hint)
+        return _flatten_return_annotation(args[0]) if args else []
+    return []
 
 
 def _resolve_type_hints(

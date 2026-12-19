@@ -67,6 +67,10 @@ class StepConfig:
     # A bare return of one of these types is ordinary dispatch; any other bare
     # event under a list-returning annotation is a runtime error.
     bare_return_types: tuple[Any, ...] = ()
+    # Element types of the list members of a fan-out return union
+    # (``-> list[A] | B`` -> (A,)). Only these open a child stream; empty
+    # for steps that do not return a list.
+    list_return_types: tuple[Any, ...] = ()
     # Collection-stream fan-in: set to ``(parameter_name, element_event_types)``
     # when the step declares a single ``list[E]`` parameter. The element types are
     # a tuple — ``list[Done]`` -> ``(Done,)``; a union flat list ``list[A | B]`` ->
@@ -251,6 +255,7 @@ def make_step_function(
         collect_params=collect_params,
         is_fan_out=spec.is_fan_out,
         bare_return_types=tuple(spec.bare_return_types),
+        list_return_types=tuple(spec.list_return_types),
         collection_param=spec.collection_param,
         collection_policy=spec.collection_policy,
         accept_event_subclasses=accept_event_subclasses,
