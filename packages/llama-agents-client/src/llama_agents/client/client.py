@@ -345,9 +345,7 @@ class WorkflowClient:
             except Exception as e:
                 raise ValueError(f"Impossible to serialize the context because of: {e}")
         request_body: dict[str, Any] = {
-            "start_event": start_event
-            if start_event is not None
-            else _serialize_event(StartEvent()),
+            "start_event": start_event if start_event is not None else {},
             "context": context if context is not None else {},
         }
         if handler_id:
