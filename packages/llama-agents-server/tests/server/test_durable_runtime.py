@@ -551,10 +551,45 @@ async def test_destroy_cancels_resume_task(
 
 
 @pytest.mark.asyncio
+async def test_stop_drains_in_flight_idle_release(
+    memory_store: MemoryWorkflowStore,
+    waiting_workflow: WaitingWorkflow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store can be closed as soon as the server context exits."""
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    unblock = asyncio.Event()
+    query = memory_store.query
+
+    async def slow_query(filters: HandlerQuery) -> list[PersistentHandler]:
+        handlers = await query(filters)
+        if filters.run_id_in and any(h.idle_since is not None for h in handlers):
+            started.set()
+            try:
+                await unblock.wait()
+            finally:
+                finished.set()
+        return handlers
+
+    monkeypatch.setattr(memory_store, "query", slow_query)
+    server = WorkflowServer(workflow_store=memory_store, idle_timeout=0.01)
+    server.add_workflow("test", waiting_workflow)
+
+    try:
+        async with server.contextmanager():
+            await server._service.start_workflow(waiting_workflow, "stop-idle")
+            await asyncio.wait_for(started.wait(), timeout=2)
+        assert finished.is_set()
+    finally:
+        unblock.set()
+
+
+@pytest.mark.asyncio
 async def test_destroy_aborts_active_runs(
     memory_store: MemoryWorkflowStore, waiting_workflow: WaitingWorkflow
 ) -> None:
-    """destroy() should abort all active runs via _on_server_stop."""
+    """destroy() should abort all active runs before returning."""
     server = WorkflowServer(workflow_store=memory_store, idle_timeout=0.01)
     server.add_workflow("test", waiting_workflow)
 
@@ -569,11 +604,7 @@ async def test_destroy_aborts_active_runs(
 
         await wait_for_passing(run_is_active, max_duration=2.0, interval=0.01)
 
-    # After exit, active runs should be cleared.
-    async def active_runs_cleared() -> None:
-        assert len(idle_release._active_run_ids) == 0
-
-    await wait_for_passing(active_runs_cleared, max_duration=2.0, interval=0.01)
+    assert not idle_release._active_run_ids
 
 
 @pytest.mark.asyncio
