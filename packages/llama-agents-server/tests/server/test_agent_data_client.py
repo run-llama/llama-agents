@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Callable
 
 import httpx
@@ -12,6 +13,24 @@ import pytest
 from llama_agents.server._store.agent_data_client import AgentDataClient
 
 Handler = Callable[[httpx.Request], httpx.Response]
+
+
+async def test_search_pages_follows_tokens_even_after_an_empty_page() -> None:
+    tokens: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = json.loads(request.content).get("page_token")
+        tokens.append(token)
+        pages = {
+            None: {"items": [{"id": "a"}], "next_page_token": "next"},
+            "next": {"items": [], "next_page_token": "last"},
+            "last": {"items": [{"id": "b"}]},
+        }
+        return httpx.Response(200, json=pages[token])
+
+    pages = [page async for page in _client(handler).search_pages("events")]
+    assert pages == [[{"id": "a"}], [], [{"id": "b"}]]
+    assert tokens == [None, "next", "last"]
 
 
 def _client(handler: Handler, **kwargs: Any) -> AgentDataClient:

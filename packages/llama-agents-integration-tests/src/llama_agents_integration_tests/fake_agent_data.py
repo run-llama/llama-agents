@@ -78,6 +78,8 @@ class FakeAgentDataBackend:
                     return False
                 if op == "gte" and (value is None or value < expected):
                     return False
+                if op == "lte" and (value is None or value > expected):
+                    return False
         return True
 
     def create(
@@ -130,14 +132,22 @@ class FakeAgentDataBackend:
 
         if method == "POST" and path == "/api/v1/beta/agent-data/:search":
             body = json.loads(request.content)
+            start = int(body.get("page_token", 0))
+            end = start + body.get("page_size", 100)
             items = self.search(
                 body["deployment_name"],
                 body["collection"],
                 body.get("filter"),
-                body.get("page_size", 100),
+                end + 1,
                 body.get("order_by"),
             )
-            return httpx.Response(200, json={"items": items})
+            return httpx.Response(
+                200,
+                json={
+                    "items": items[start:end],
+                    "next_page_token": str(end) if len(items) > end else None,
+                },
+            )
 
         if method == "POST" and path == "/api/v1/beta/agent-data/:delete":
             body = json.loads(request.content)

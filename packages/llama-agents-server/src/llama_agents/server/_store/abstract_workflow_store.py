@@ -207,6 +207,11 @@ class AbstractWorkflowStore(ABC):
         self, run_id: str, after_sequence: int | None = None, limit: int | None = None
     ) -> list[StoredEvent]: ...
 
+    async def get_latest_event(self, run_id: str) -> StoredEvent | None:
+        """Return the last persisted event, if any, in sequence order."""
+        events = await self.query_events(run_id)
+        return events[-1] if events else None
+
     @abstractmethod
     async def append_tick(self, run_id: str, tick_data: dict[str, Any]) -> None: ...
 

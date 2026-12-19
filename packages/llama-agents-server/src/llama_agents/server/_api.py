@@ -669,22 +669,20 @@ class _WorkflowAPI:
         if run_id is None:
             raise HTTPException(detail="Handler has no associated run", status_code=404)
 
-        # Resolve "now" cursor to current max sequence
-        if after_sequence is None:
-            all_current = await store.query_events(run_id)
-            after_sequence = all_current[-1].sequence if all_current else -1
-
-        # Check if already fully consumed
-        remaining_events = await store.query_events(
-            run_id, after_sequence=after_sequence
-        )
-        if not remaining_events:
-            all_events = await store.query_events(run_id)
-            run_is_complete = is_terminal_status(persistent.status) or (
-                bool(all_events)
-                and AbstractWorkflowStore._is_terminal_event(all_events[-1])
-            )
-            if run_is_complete:
+        if after_sequence is None or not await store.query_events(
+            run_id, after_sequence=after_sequence, limit=1
+        ):
+            latest = await store.get_latest_event(run_id)
+            if after_sequence is None:
+                after_sequence = latest.sequence if latest else -1
+            caught_up = latest is None or latest.sequence <= after_sequence
+            if caught_up and (
+                is_terminal_status(persistent.status)
+                or (
+                    latest is not None
+                    and AbstractWorkflowStore._is_terminal_event(latest)
+                )
+            ):
                 return None
 
         _INTERNAL_EVENT_TYPE = InternalDispatchEvent.__name__

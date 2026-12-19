@@ -29,6 +29,13 @@ from .agent_data_state_store import AgentDataStateStore
 logger = logging.getLogger(__name__)
 
 _TICK_PAGE_SIZE = 100
+_EVENT_PAGE_SIZE = 1000
+
+
+class _SubscriberQueue(asyncio.Queue[StoredEvent | None]):
+    # Events broadcast after registration belong to this queue even if their
+    # HTTP writes finish out of order while historical pages are being read.
+    first_sequence: int | None = None
 
 
 class AgentDataStore(AbstractWorkflowStore):
@@ -76,7 +83,7 @@ class AgentDataStore(AbstractWorkflowStore):
         self._event_seq_lock: asyncio.Lock | None = None
         self._tick_seq_lock: asyncio.Lock | None = None
 
-        self._subscriber_queues: dict[str, list[asyncio.Queue[StoredEvent | None]]] = {}
+        self._subscriber_queues: dict[str, list[_SubscriberQueue]] = {}
         # Strong refs: facades stay alive for the run; _cleanup_run evicts
         # them on terminal events.
         self._state_store_cache = {}
@@ -97,15 +104,13 @@ class AgentDataStore(AbstractWorkflowStore):
     # In-memory subscriber helpers
     # ------------------------------------------------------------------
 
-    def _add_subscriber_queue(self, run_id: str) -> asyncio.Queue[StoredEvent | None]:
+    def _add_subscriber_queue(self, run_id: str) -> _SubscriberQueue:
         """Create and register a new subscriber queue for a run."""
-        queue: asyncio.Queue[StoredEvent | None] = asyncio.Queue()
+        queue = _SubscriberQueue()
         self._subscriber_queues.setdefault(run_id, []).append(queue)
         return queue
 
-    def _remove_subscriber_queue(
-        self, run_id: str, queue: asyncio.Queue[StoredEvent | None]
-    ) -> None:
+    def _remove_subscriber_queue(self, run_id: str, queue: _SubscriberQueue) -> None:
         """Unregister a subscriber queue. Cleans up the list if empty."""
         queues = self._subscriber_queues.get(run_id)
         if queues is not None:
@@ -119,6 +124,8 @@ class AgentDataStore(AbstractWorkflowStore):
     def _broadcast_to_subscribers(self, run_id: str, event: StoredEvent) -> None:
         """Deliver an event to all in-memory subscriber queues for a run."""
         for queue in self._subscriber_queues.get(run_id, ()):
+            if queue.first_sequence is None:
+                queue.first_sequence = event.sequence
             queue.put_nowait(event)
 
     def _track_pending(
@@ -366,26 +373,59 @@ class AgentDataStore(AbstractWorkflowStore):
         if self._is_terminal_event(stored):
             await self._cleanup_run(run_id)
 
+    async def get_latest_event(self, run_id: str) -> StoredEvent | None:
+        await self._regroup_events(run_id)
+        async for items in self._client.search_pages(
+            self._events_collection,
+            {"run_id": {"eq": run_id}},
+            page_size=1,
+            order_by="sequence desc",
+        ):
+            if items:
+                return StoredEvent.model_validate(items[0]["data"])
+        return None
+
+    async def _event_history(
+        self,
+        run_id: str,
+        after_sequence: int,
+        limit: int | None = None,
+    ) -> AsyncIterator[StoredEvent]:
+        if limit is not None and limit <= 0:
+            return
+        bounds = {"gt": after_sequence}
+        if limit is None:
+            # A busy run can keep appending while the subscriber replays history.
+            # Freeze the end of backfill; later events are already in its live queue.
+            latest = await self.get_latest_event(run_id)
+            if latest is None or latest.sequence <= after_sequence:
+                return
+            bounds["lte"] = latest.sequence
+        else:
+            await self._regroup_events(run_id)
+
+        filters = {"run_id": {"eq": run_id}, "sequence": bounds}
+        page_size = (
+            min(limit, _EVENT_PAGE_SIZE) if limit is not None else _EVENT_PAGE_SIZE
+        )
+        async for items in self._client.search_pages(
+            self._events_collection, filters, page_size, "sequence"
+        ):
+            for item in items:
+                yield StoredEvent.model_validate(item["data"])
+                if limit is not None:
+                    limit -= 1
+                    if limit == 0:
+                        return
+
     async def query_events(
         self,
         run_id: str,
         after_sequence: int | None = None,
         limit: int | None = None,
     ) -> list[StoredEvent]:
-        await self._regroup_events(run_id)
-
-        filters: dict[str, Any] = {"run_id": {"eq": run_id}}
-        if after_sequence is not None:
-            filters["sequence"] = {"gte": after_sequence + 1}
-
-        items = await self._client.search(
-            self._events_collection,
-            filters,
-            page_size=limit or 1000,
-            order_by="sequence",
-        )
-
-        return [StoredEvent.model_validate(item["data"]) for item in items]
+        cursor = -1 if after_sequence is None else after_sequence
+        return [event async for event in self._event_history(run_id, cursor, limit)]
 
     # ------------------------------------------------------------------
     # Event subscription
@@ -405,8 +445,12 @@ class AgentDataStore(AbstractWorkflowStore):
             cursor = after_sequence
 
             # Backfill: yield historical events already persisted
-            backfill = await self.query_events(run_id, after_sequence=cursor)
-            for event in backfill:
+            async for event in self._event_history(run_id, cursor):
+                if (
+                    queue.first_sequence is not None
+                    and event.sequence >= queue.first_sequence
+                ):
+                    break
                 yield event
                 cursor = event.sequence
                 if self._is_terminal_event(event):
