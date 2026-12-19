@@ -317,6 +317,27 @@ def test_apply_deployment_update_basic_fields() -> None:
     assert existing_spec.deploymentFilePath == "old_deploy.yml"
 
 
+def test_apply_deployment_update_keeps_template_name_and_image() -> None:
+    """Fields the update API doesn't touch survive the whole-spec replace."""
+    existing_spec = LlamaDeploymentSpec.model_validate(
+        {
+            "projectId": "test-project",
+            "repoUrl": "https://github.com/user/repo.git",
+            "templateName": "large",
+            "image": "registry.example.com/appserver",
+        }
+    )
+
+    result = apply_deployment_update(DeploymentUpdate(git_ref="v2"), existing_spec)
+
+    assert result.updated_spec.gitRef == "v2"
+    assert result.updated_spec.templateName == "large"
+    assert result.updated_spec.image == "registry.example.com/appserver"
+    dumped = result.updated_spec.model_dump(exclude_none=True)
+    assert dumped["templateName"] == "large"
+    assert dumped["image"] == "registry.example.com/appserver"
+
+
 def test_apply_deployment_update_personal_access_token() -> None:
     """Test PAT updates (stored as GITHUB_PAT secret)"""
     existing_spec = LlamaDeploymentSpec(
