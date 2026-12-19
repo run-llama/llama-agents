@@ -219,6 +219,20 @@ def test_wait_exponential_cap() -> None:
     assert w(2) == 50.0
 
 
+def test_exponential_wait_strategies_keep_their_cap_after_overflow() -> None:
+    assert wait_exponential(max=60)(1024) == 60
+    assert wait_exponential_jitter(max=60)(1024, seed=42) == 60
+    random_wait = wait_random_exponential(max=60)
+    assert random_wait(1024, seed=42) == random_wait(10, seed=42)
+
+
+def test_wait_exponential_with_small_multiplier_avoids_intermediate_overflow() -> None:
+    multiplier = 2.0**-1000
+    wait = wait_exponential(multiplier=multiplier, max=2.0**30)
+    assert wait(1024) == pytest.approx(2.0**24)
+    assert wait_exponential(multiplier=0, max=60)(1024) == 0
+
+
 def test_wait_incrementing() -> None:
     w = wait_incrementing(start=1.0, increment=0.5, max=2.0)
     assert w(0) == 1.0
@@ -752,6 +766,27 @@ async def test_retry_e2e_retry_policy() -> None:
 
     res = await WorkflowTestRunner(DummyWorkflow(disable_validation=True)).run()
     assert res.result == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_retry_e2e_caps_exponential_wait_on_overflow() -> None:
+    class FlakyWorkflow(Workflow):
+        attempts = 0
+
+        @step(
+            retry_policy=retry_policy(
+                wait=wait_exponential(exp_base=1e200, max=0.001),
+                stop=stop_after_attempt(4),
+            )
+        )
+        async def run_step(self, ev: StartEvent) -> StopEvent:
+            self.attempts += 1
+            if self.attempts < 4:
+                raise ValueError("transient failure")
+            return StopEvent(result=self.attempts)
+
+    result = await FlakyWorkflow().run()
+    assert result == 4
 
 
 @pytest.mark.asyncio
