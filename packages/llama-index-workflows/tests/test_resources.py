@@ -1046,3 +1046,60 @@ async def test_resource_config_deferred_in_workflow(
 
     # Now it should work
     await wf.run()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_async_resource_resolution_no_false_cycle() -> None:
+    """Concurrent tasks resolving the same async resource must not trigger a false cycle error."""
+    import asyncio
+
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def get_async_client() -> str:
+        nonlocal entered_count
+        entered_count += 1
+        if entered_count >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=1.0)
+        return "client"
+
+    rm = ResourceManager()
+    res = Resource(get_async_client, cache=True)
+
+    results = await asyncio.gather(rm.get(res), rm.get(res))
+    assert results == ["client", "client"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uncached_resource_scopes_isolated() -> None:
+    """Concurrent resolution scopes must not share or prematurely clear uncached resources."""
+    import asyncio
+
+    both_started = asyncio.Event()
+    started = 0
+    counter = 0
+
+    async def make_session() -> int:
+        nonlocal started, counter
+        counter += 1
+        session_id = counter
+        started += 1
+        if started >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1.0)
+        return session_id
+
+    rm = ResourceManager()
+    res = Resource(make_session, cache=False)
+
+    async def resolve_twice() -> tuple[int, int]:
+        with rm.resolution_scope():
+            first = await rm.get(res)
+            second = await rm.get(res)
+            return first, second
+
+    (a1, a2), (b1, b2) = await asyncio.gather(resolve_twice(), resolve_twice())
+    assert a1 == a2
+    assert b1 == b2
+    assert a1 != b1
