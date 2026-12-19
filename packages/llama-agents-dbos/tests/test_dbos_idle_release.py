@@ -32,6 +32,7 @@ from workflows.context import Context
 from workflows.context.state_store import InMemoryStateStore, StateStore
 from workflows.decorators import step
 from workflows.events import Event, StartEvent, StopEvent, WorkflowIdleEvent
+from workflows.runtime.control_loop import rebuild_state_from_ticks
 from workflows.runtime.runtime_decorators import BaseRuntimeDecorator
 from workflows.runtime.types.internal_state import BrokerState
 from workflows.runtime.types.plugin import (
@@ -897,9 +898,12 @@ async def test_do_resume_refreshes_owner_before_purging_or_starting_replacement(
         side_effect=_rebuild_and_steal
     )
 
-    result = await decorator._do_resume("run-1", resume_claim=claim)
+    result = await decorator._do_resume(
+        "run-1", resume_claim=claim, pending_tick=TickAddEvent(event=StartEvent())
+    )
 
     assert result is None
+    assert await store.get_ticks("run-1") == []
     assert len(stub_runtime.run_workflow_calls) == 0
     mock_dbos.delete_workflow_async.assert_not_called()
     mock_journal_crud.delete.assert_not_called()
@@ -1177,9 +1181,15 @@ async def test_do_resume_includes_pending_tick_in_rebuilt_state(
     call = stub_runtime.run_workflow_calls[0]
     init_state = call["init_state"]
     assert init_state is not None
-    # Without the pending tick injection, is_running would remain False.
-    # StartEvent via TickAddEvent sets is_running=True in the rebuilt state.
-    assert init_state.is_running is True
+    # The runner must receive the input exactly once, so it is journaled along
+    # with the result. The resuming caller must not write to the tick log.
+    assert await store.get_ticks("run-1") == []
+    assert init_state.is_running is False
+    queued = init_state.rehydrate_with_ticks()
+    assert queued == [tick]
+    assert init_state.rehydrate_with_ticks() == []
+    rebuilt = rebuild_state_from_ticks(init_state, queued, run_id="run-1")
+    assert rebuilt.is_running is True
 
 
 @pytest.mark.asyncio()
