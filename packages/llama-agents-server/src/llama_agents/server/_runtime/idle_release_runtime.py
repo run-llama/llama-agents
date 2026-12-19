@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
 from datetime import datetime, timezone
 from typing import Any
 
@@ -69,7 +68,7 @@ class _IdleReleaseInternalRunAdapter(BaseInternalRunAdapterDecorator):
             )
         await super().write_to_event_stream(event)
         if isinstance(event, WorkflowIdleEvent):
-            self._runtime._spawn_task(self._runtime._deferred_release(self.run_id))
+            self._runtime._schedule_release(self.run_id)
 
 
 class IdleReleaseExternalRunAdapter(BaseExternalRunAdapterDecorator):
@@ -128,15 +127,16 @@ class IdleReleaseDecorator(BaseRuntimeDecorator):
         self._persistence: TickPersistenceDecorator = decorated
         self._reload_lock = KeyedLock()
         self._active_run_ids: set[str] = set()
-        self._background_tasks: set[asyncio.Task[None]] = set()
-        self.stop_task: asyncio.Task[None] | None = None
+        self._release_tasks: set[asyncio.Task[None]] = set()
         self._idle_timeout = idle_timeout
 
-    def _spawn_task(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
-        task = asyncio.create_task(coro)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-        return task
+    def _schedule_release(self, run_id: str) -> None:
+        # An idle event may finish publishing while the server is stopping.
+        if run_id not in self._active_run_ids:
+            return
+        task = asyncio.create_task(self._deferred_release(run_id))
+        self._release_tasks.add(task)
+        task.add_done_callback(self._release_tasks.discard)
 
     @override
     def run_workflow(
@@ -233,17 +233,16 @@ class IdleReleaseDecorator(BaseRuntimeDecorator):
     @override
     async def destroy(self) -> None:
         await super().destroy()
-        if self.stop_task is not None:
-            try:
-                self.stop_task.cancel()
-            except Exception:
-                pass
-        self.stop_task = self._spawn_task(self._on_server_stop())
-
-    async def _on_server_stop(self) -> None:
-        """Cancel all active runs."""
         run_ids = list(self._active_run_ids)
         logger.info(f"Shutting down. Cancelling {len(run_ids)} handlers.")
         for run_id in run_ids:
             self._abort_inner_run(run_id)
         self._active_run_ids.clear()
+
+        # Releases may be asleep or already querying the store. Finish their
+        # cancellation before the caller can close the store.
+        tasks = list(self._release_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
