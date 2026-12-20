@@ -195,6 +195,9 @@ class BaseExternalRunAdapterDecorator(ExternalRunAdapter):
     async def get_result(self) -> StopEvent:
         return await self._decorated.get_result()
 
+    def get_stop_event(self) -> StopEvent | None:
+        return self._decorated.get_stop_event()
+
     async def cancel(self) -> None:
         await self._decorated.cancel()
 

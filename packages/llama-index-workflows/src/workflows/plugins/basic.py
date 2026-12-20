@@ -92,6 +92,9 @@ class AsyncioAdapterQueues:
         self.init_state = init_state
         self.ticks: list[WorkflowTick] = []
         self.state_store = state_store
+        # Last terminal StopEvent written to the event stream (success, timeout,
+        # failure or cancellation), so the handler can report it after an error.
+        self.last_stop_event: StopEvent | None = None
         # run_workflow sets the serializer used for journal records.
         self.serializer: BaseSerializer | None = None
 
@@ -137,6 +140,8 @@ class InternalAsyncioAdapter(InternalRunAdapter, SnapshottableAdapter):
         return self._queues.init_state
 
     async def write_to_event_stream(self, event: Event) -> None:
+        if isinstance(event, StopEvent):
+            self._queues.last_stop_event = event
         self._queues.publish_queue.put_nowait(event)
 
     async def get_now(self) -> float:
@@ -226,6 +231,9 @@ class ExternalAsyncioAdapter(
 
     async def get_result(self) -> StopEvent:
         return await self._queues.complete
+
+    def get_stop_event(self) -> StopEvent | None:
+        return self._queues.last_stop_event
 
     def get_result_or_none(self) -> StopEvent | None:
         if not self._queues.complete.done():
