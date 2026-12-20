@@ -1224,3 +1224,34 @@ async def test_validation_cache_invalidated_on_add_step() -> None:
     # Next run() must re-validate (cache is stale due to version bump)
     await WorkflowTestRunner(wf).run()
     assert wf._validated_version == AddStepCacheWorkflow._step_functions_version
+
+
+@pytest.mark.asyncio
+async def test_sequential_wait_for_event_same_type_preserves_first_result() -> None:
+    class Ask(InputRequiredEvent):
+        prompt: str
+
+    class Answer(HumanResponseEvent):
+        reply: str
+
+    class Interview(Workflow):
+        @step
+        async def interview(self, ctx: Context, ev: StartEvent) -> StopEvent:
+            first = await ctx.wait_for_event(
+                Answer, waiter_event=Ask(prompt="first?"), waiter_id="first"
+            )
+            second = await ctx.wait_for_event(
+                Answer, waiter_event=Ask(prompt="second?"), waiter_id="second"
+            )
+            return StopEvent(result=(first.reply, second.reply))
+
+    wf = Interview(timeout=10)
+    ctx = Context(wf)
+    handler = wf.run(ctx=ctx)
+    answers = iter(["A", "B"])
+    async for event in ctx.stream_events():
+        if isinstance(event, Ask):
+            ctx.send_event(Answer(reply=next(answers)))
+
+    result = await handler
+    assert result == ("A", "B")
