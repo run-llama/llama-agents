@@ -77,6 +77,11 @@ class WorkflowHandler(Awaitable[RunResultT]):
         if exc is None:
             return
         self._result_exception = exc
+        if self._result is None:
+            # Timeout and failure publish WorkflowTimedOutEvent / WorkflowFailedEvent
+            # to the stream and then raise; keep that terminal event so
+            # get_stop_event() is defined once the run is done.
+            self._result = self._external_adapter.get_stop_event()
         if isinstance(exc, WorkflowCancelledByUser) and self._result is None:
             # Preserve cancellation in handler state without changing await semantics.
             self._result = WorkflowCancelledEvent()

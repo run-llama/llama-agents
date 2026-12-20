@@ -334,6 +334,14 @@ class ExternalRunAdapter(ABC):
         """
         Get the result of the workflow run, if completed. Will raise if the workflow failed or was cancelled
         """
+
+    def get_stop_event(self) -> StopEvent | None:
+        """
+        The terminal StopEvent of the run (including WorkflowTimedOutEvent,
+        WorkflowFailedEvent and WorkflowCancelledEvent) if the runtime kept it,
+        else None.
+        """
+        return None
         ...
 
     async def cancel(self) -> None:
