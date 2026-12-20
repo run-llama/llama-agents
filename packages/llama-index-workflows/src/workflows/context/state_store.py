@@ -244,7 +244,7 @@ def encode_state(
     known_unserializable_keys: tuple[str, ...] = KNOWN_UNSERIALIZABLE_KEYS,
 ) -> tuple[Any, str, str]:
     """Encode a state model and its self-describing metadata."""
-    if isinstance(state, DictState):
+    if type(state) is DictState:
         state_data = serialize_dict_state_data(
             state, serializer, known_unserializable_keys
         )
@@ -269,7 +269,7 @@ def _tree_value(serializer: JsonSerializer, value: Any) -> Any:
 
 def encode_state_tree(state: BaseModel, serializer: JsonSerializer) -> dict[str, Any]:
     """Encode state as a JSON tree with paths that patches can address."""
-    if isinstance(state, DictState):
+    if type(state) is DictState:
         encode = functools.partial(_tree_value, serializer)
         data = serialize_dict_state_data(state, serializer, encode=encode)
         return {STATE_TREE_KEY: "dict", **data}
