@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Any
 
@@ -47,6 +48,7 @@ from workflows.runtime.types.plugin import (
     WaitResultTick,
 )
 from workflows.runtime.types.ticks import (
+    TickAddEvent,
     TickIdleRelease,
     WorkflowTick,
 )
@@ -61,6 +63,21 @@ logger = logging.getLogger(__name__)
 # How long to wait before declaring a "releasing" state as crashed
 CRASH_TIMEOUT_SECONDS = 120.0
 STALE_RELEASING_GRACE_SECONDS = 5.0
+
+
+@dataclass(kw_only=True)
+class _ResumeState(BrokerState):
+    """Carry the wake-up event to the first loop iteration, including its target."""
+
+    pending_tick: TickAddEvent | None
+
+    @override
+    def rehydrate_with_ticks(self) -> list[WorkflowTick]:
+        ticks = super().rehydrate_with_ticks()
+        if self.pending_tick is not None:
+            ticks.append(self.pending_tick)
+            self.pending_tick = None
+        return ticks
 
 
 class _DBOSIdleReleaseInternalRunAdapter(BaseInternalRunAdapterDecorator):
@@ -376,9 +393,18 @@ class DBOSIdleReleaseDecorator(BaseRuntimeDecorator):
         # Rebuild BrokerState from persisted ticks
         init_state = await self._broker_state_from_ticks(workflow, run_id)
 
-        # Include the pending tick in the rebuilt state so the control loop
-        # has it queued before it starts processing.
-        if pending_tick is not None:
+        # Let the runner journal the incoming event before it dispatches work.
+        # Folding it into the state here would leave only its results on replay.
+        if isinstance(pending_tick, TickAddEvent):
+            init_state = _ResumeState(
+                **{
+                    f.name: getattr(init_state, f.name)
+                    for f in fields(BrokerState)
+                    if f.init
+                },
+                pending_tick=pending_tick,
+            )
+        elif pending_tick is not None:
             init_state = rebuild_state_from_ticks(
                 init_state, [pending_tick], run_id=run_id
             )

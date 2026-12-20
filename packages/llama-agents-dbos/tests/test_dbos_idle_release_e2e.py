@@ -21,10 +21,20 @@ from typing import Any
 import asyncpg
 import httpx
 import pytest
+from dbos import DBOS
 from llama_agents.client import WorkflowClient
+from llama_agents.dbos import DBOSRuntime
+from llama_agents.server import WorkflowServer
+from llama_agents.server._store.abstract_workflow_store import stream_workflow_ticks
 from sqlalchemy.engine import make_url
 from tests.fixtures.sample_workflows.hitl import UserInput
-from workflows.events import WorkflowIdleEvent
+from tests.fixtures.sample_workflows.three_step_hitl import (
+    HITLWorkflow,
+    NameResponseEvent,
+    QuestResponseEvent,
+)
+from workflows.events import StopEvent, WorkflowIdleEvent
+from workflows.runtime.types.ticks import TickAddEvent
 
 REPLICA_SERVER_PATH = str(Path(__file__).parent / "fixtures" / "replica_server.py")
 WORKFLOW_PATH = "tests.fixtures.sample_workflows.hitl:TestWorkflow"
@@ -268,6 +278,73 @@ async def test_idle_release_e2e_sqlite(tmp_path: Path) -> None:
     db_path = tmp_path / "idle_e2e.sqlite3"
     db_url = f"sqlite+pysqlite:///{db_path}?check_same_thread=false"
     await _run_idle_release_test(18010, db_url)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_two_idle_resumes_preserve_both_answers(tmp_path: Path) -> None:
+    """The next resume needs the event that triggered the previous one."""
+    db_url = f"sqlite+pysqlite:///{tmp_path / 'answers.sqlite3'}"
+    DBOS(
+        config={
+            "name": "idle-answers",
+            "system_database_url": db_url,
+            "run_admin_server": False,
+        }
+    )
+    runtime = DBOSRuntime(polling_interval_sec=0.01)
+    store = runtime.create_workflow_store()
+    server = WorkflowServer(
+        runtime=runtime.build_server_runtime(idle_timeout=IDLE_TIMEOUT),
+        workflow_store=store,
+    )
+    server.add_workflow("questions", HITLWorkflow())
+    async with (
+        server.contextmanager(),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+        ) as http,
+    ):
+        client = WorkflowClient(httpx_client=http)
+        handler = await client.run_workflow_nowait("questions")
+        run_id = handler.run_id
+        assert run_id
+
+        await _wait_for_table_value(
+            db_url, "run_lifecycle", "state", "run_id", run_id, "released"
+        )
+        name = NameResponseEvent(response="Ada")
+        assert (await client.send_event(handler.handler_id, name)).status == "sent"
+
+        # Sending schedules delivery. Wait for the second prompt before polling.
+        async def wait_for_quest() -> None:
+            async for item in store.subscribe_events(run_id):
+                if item.event.type == "QuestInputEvent":
+                    return
+            pytest.fail("Missing second prompt")
+
+        await asyncio.wait_for(wait_for_quest(), timeout=10)
+        await _wait_for_table_value(
+            db_url, "run_lifecycle", "state", "run_id", run_id, "released"
+        )
+        names = [
+            tick.event.response
+            async for tick in stream_workflow_ticks(store, run_id)
+            if isinstance(tick, TickAddEvent)
+            and isinstance(tick.event, NameResponseEvent)
+        ]
+        assert names == ["Ada"]
+
+        quest = QuestResponseEvent(response="Testing")
+        assert (await client.send_event(handler.handler_id, quest)).status == "sent"
+        await _wait_for_handler_status(client, handler.handler_id, "completed")
+        completed = await client.get_handler(handler.handler_id)
+        assert completed.run_id == run_id
+        assert completed.result is not None
+        expected = {"name": "Ada", "quest": "Testing"}
+        assert completed.result.value["result"] == expected
+        result = await asyncio.wait_for(DBOS.get_result_async(run_id), timeout=10)
+        assert isinstance(result, StopEvent)
+        assert result.result == expected
 
 
 @pytest.mark.docker
