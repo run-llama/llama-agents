@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 
 import pytest
@@ -223,3 +224,17 @@ def test_wakeup_and_waiter_timeout_ticks_accrue_alive_budget() -> None:
 
     assert state.elapsed_alive == 2.0
     assert state.last_alive_stamp == 12.0
+
+
+@pytest.mark.asyncio
+async def test_completed_context_new_run_gets_fresh_timeout_window() -> None:
+    class SlowWorkflow(Workflow):
+        @step
+        async def start(self, ev: StartEvent) -> StopEvent:
+            await asyncio.sleep(0.6)
+            return StopEvent(result="ok")
+
+    workflow = SlowWorkflow(timeout=1.0)
+    ctx = Context(workflow)
+    assert await workflow.run(ctx=ctx) == "ok"
+    assert await workflow.run(ctx=ctx) == "ok"
