@@ -617,3 +617,51 @@ async def test_disabled_validation_rejects_ambiguous_recovery_routes() -> None:
     flow = Flow(disable_validation=True)
     with pytest.raises(WorkflowValidationError, match="wildcard @catch_error"):
         await flow.run()
+
+
+@pytest.mark.asyncio
+async def test_catch_error_handler_can_reach_multi_slot_fan_in() -> None:
+    class Fork(Event):
+        pass
+
+    class Left(Event):
+        pass
+
+    class Right(Event):
+        pass
+
+    class LeftDone(Event):
+        value: int
+
+    class RightDone(Event):
+        value: int
+
+    class RecoveredFanIn(Workflow):
+        @step
+        async def begin(self, ev: StartEvent) -> StopEvent:
+            raise RuntimeError("boom")
+
+        @catch_error(for_steps=["begin"])
+        async def recover(self, ev: StepFailedEvent) -> Fork:
+            return Fork()
+
+        @step
+        async def fork(self, ctx: Context, ev: Fork) -> Left | Right | None:
+            ctx.send_event(Left())
+            ctx.send_event(Right())
+            return None
+
+        @step
+        async def left(self, ev: Left) -> LeftDone:
+            return LeftDone(value=1)
+
+        @step
+        async def right(self, ev: Right) -> RightDone:
+            return RightDone(value=2)
+
+        @step
+        async def join(self, first: LeftDone, second: RightDone) -> StopEvent:
+            return StopEvent(result=first.value + second.value)
+
+    result = await RecoveredFanIn(timeout=10).run()
+    assert result == 3
