@@ -72,3 +72,17 @@ printf '%s\n' "$status"
 ```
 
 Prefer a stable `name` in `deployment.yaml` over parsing the status message when downstream steps need the deployment name.
+
+## Waiting on the outside world
+
+Before shipping, check one thing: **who keeps watching while your agent is not running?**
+
+Polling loops, in-process timers, and background tasks all stop when the process exits, the host sleeps, or the deployment scales to zero. If a workflow waits on something external — a CI run finishing, a deploy completing, a page or price changing, an API coming back — that wait needs to live somewhere that outlasts the process.
+
+Common options:
+
+- **An always-on worker you operate** — full control, but you run and monitor it around the clock.
+- **A durable-execution or scheduling platform** — if you already run one, its timers and schedules cover fixed waits well.
+- **An event-driven wake-up** — an external watcher or webhook that calls your deployment when the condition is met, instead of your agent polling for it.
+
+Whichever you choose, decide up front: how long the wait can last before it times out, what happens if the wake-up is delivered twice (make the handler idempotent), and how you verify that a wake-up really came from the watcher you configured.
