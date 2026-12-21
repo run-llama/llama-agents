@@ -21,11 +21,18 @@ from dbos._context import get_local_dbos_context
 from llama_agents.dbos import DBOSRuntime
 from llama_agents.dbos.journal.crud import SqliteJournalCrud
 from llama_agents.dbos.journal.task_journal import TaskJournal
-from llama_agents.dbos.runtime import InternalDBOSAdapter
+from llama_agents.dbos.runtime import (
+    InternalDBOSAdapter,
+    _DBOSPersistenceAdapter,
+    _tick_replay,
+    _TickReplay,
+)
 from llama_agents.server._pool import PoolProvider
 from llama_agents.server._store.postgres_state_store import PostgresStateStore
+from llama_agents.server._store.sqlite import sqlite_workflow_store
 from pydantic import Field
 from sqlalchemy.engine import Engine
+from tests.fixtures.sample_workflows.hitl import UserInput
 from workflows.context import Context
 from workflows.context.serializers import JsonSerializer
 from workflows.context.state_store import DictState, InMemoryStateStore, StateStore
@@ -35,6 +42,13 @@ from workflows.runtime.types.internal_state import BrokerState
 from workflows.runtime.types.named_task import WorkerTask
 from workflows.runtime.types.plugin import RegisteredWorkflow
 from workflows.runtime.types.step_id import StepId
+from workflows.runtime.types.ticks import (
+    TickAddEvent,
+    TickIdleCheck,
+    TickIdleRelease,
+    TickSessionStart,
+    WorkflowTick,
+)
 from workflows.testing import WorkflowTestRunner
 from workflows.workflow import Workflow
 
@@ -47,6 +61,137 @@ def _fake_sqlite_engine() -> Engine:
             url=SimpleNamespace(database=":memory:"),
         ),
     )
+
+
+TickStore = tuple[sqlite_workflow_store.SqliteWorkflowStore, _DBOSPersistenceAdapter]
+
+
+@pytest.fixture
+def tick_store(journal_db_path: str, sqlite_engine: Engine) -> TickStore:
+    store = sqlite_workflow_store.SqliteWorkflowStore(
+        journal_db_path, auto_migrate=False
+    )
+    return store, _DBOSPersistenceAdapter(
+        InternalDBOSAdapter("run", sqlite_engine, db_path=journal_db_path), store
+    )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_replay_stops_at_the_last_committed_tick(
+    tick_store: TickStore,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """A second identical input after the recovered prefix is still new."""
+    monkeypatch.setattr(sqlite_workflow_store, "_TICK_PAGE_SIZE", 2)
+    store, adapter = tick_store
+    session = TickSessionStart(stamped_at=10.0)
+    event = TickAddEvent(event=UserInput(response="one"), stamped_at=11.0)
+    history = [session, TickIdleCheck(), TickIdleRelease(), session, event]
+    for tick in history:
+        await adapter.on_tick(tick)
+
+    # Old brokers counted the wake-up input before it reached the journal.
+    replay = _TickReplay("run", 4 if legacy else 3, legacy=legacy)
+    token = _tick_replay.set(replay)
+    try:
+        for tick in (session, event, event):
+            await adapter.on_tick(tick)
+        await replay.finish()
+    finally:
+        _tick_replay.reset(token)
+
+    saved = await store.get_ticks("run")
+    assert len(saved) == len(history) + 1
+    assert saved[-1].tick_data == saved[-2].tick_data
+
+
+@pytest.mark.parametrize(
+    ("counter", "prefix", "current"),
+    [
+        pytest.param(
+            0,
+            [TickSessionStart(stamped_at=10.0), TickIdleCheck(), TickIdleRelease()],
+            [TickSessionStart(stamped_at=20.0), TickIdleCheck(), TickIdleRelease()],
+            id="second-release-committed-without-counter",
+        ),
+        pytest.param(
+            6,
+            [],
+            [
+                TickSessionStart(stamped_at=20.0),
+                TickAddEvent(event=UserInput(response="one"), stamped_at=21.0),
+                TickAddEvent(event=UserInput(response="two"), stamped_at=22.0),
+                TickAddEvent(event=UserInput(response="three"), stamped_at=23.0),
+                TickIdleCheck(),
+            ],
+            id="imported-counter-aligns-with-idle-check",
+        ),
+        pytest.param(
+            4,
+            [],
+            [TickSessionStart(stamped_at=20.0), TickIdleCheck(), TickIdleRelease()],
+            id="imported-counter-aligns-with-release",
+        ),
+    ],
+)
+async def test_replay_before_upgrade_preserves_current_session(
+    tick_store: TickStore,
+    journal_db_path: str,
+    counter: int,
+    prefix: list[WorkflowTick],
+    current: list[WorkflowTick],
+) -> None:
+    store, adapter = tick_store
+    for tick in prefix + current:
+        await adapter.on_tick(tick)
+    await SqliteJournalCrud(journal_db_path).insert("run", 0, "__pull__:0")
+    before = await store.get_ticks("run")
+
+    replay = _TickReplay("run", counter, legacy=True)
+    token = _tick_replay.set(replay)
+    try:
+        for tick in current:
+            await adapter.on_tick(tick)
+        await replay.finish()
+    finally:
+        _tick_replay.reset(token)
+    assert await store.get_ticks("run") == before
+
+
+@pytest.mark.parametrize("counter", [0, 4])
+async def test_old_resume_with_same_timestamp_and_empty_task_journal(
+    tick_store: TickStore, counter: int
+) -> None:
+    store, adapter = tick_store
+    session = TickSessionStart(stamped_at=20.0)
+    for tick in (session, TickIdleCheck(), TickIdleRelease()):
+        await adapter.on_tick(tick)
+
+    replay = _TickReplay("run", counter, legacy=True)
+    token = _tick_replay.set(replay)
+    try:
+        await adapter.on_tick(session)
+        await replay.finish()
+    finally:
+        _tick_replay.reset(token)
+    saved = await store.get_ticks("run")
+    assert len(saved) == 4
+    assert saved[0].tick_data == saved[-1].tick_data
+
+
+async def test_recovery_rejects_a_different_tick(
+    tick_store: TickStore,
+) -> None:
+    store, adapter = tick_store
+    await adapter.on_tick(TickAddEvent(event=UserInput(response="one")))
+    token = _tick_replay.set(_TickReplay("run", 0))
+    try:
+        with pytest.raises(ValueError, match="diverged at run:0"):
+            await adapter.on_tick(TickAddEvent(event=UserInput(response="two")))
+    finally:
+        _tick_replay.reset(token)
+    assert len(await store.get_ticks("run")) == 1
 
 
 def test_postgres_adapter_uses_resolved_pool_for_sync_state_store() -> None:
@@ -338,6 +483,7 @@ async def test_run_workflow_seeds_state_store_from_durable_handle() -> None:
         init_state: BrokerState,
         start_event: StartEvent | None = None,
         tags: dict[str, Any] | None = None,
+        tick_start: int | None = None,
     ) -> StopEvent:
         return StopEvent(result="done")
 
@@ -393,6 +539,7 @@ async def test_run_workflow_seeds_state_store_from_durable_handle() -> None:
     start_args = start_mock.await_args
     assert start_args is not None
     assert start_args.args[0] is workflow_run_fn
+    assert start_args.kwargs == {"tick_start": 0}
     assert start_observations == {"run_id": "run-1", "state_seeded": True}
 
 
