@@ -22,9 +22,12 @@ import asyncpg
 import httpx
 import pytest
 from llama_agents.client import WorkflowClient
+from llama_agents.server._store.abstract_workflow_store import stream_workflow_ticks
+from llama_agents.server._store.sqlite.sqlite_workflow_store import SqliteWorkflowStore
 from sqlalchemy.engine import make_url
 from tests.fixtures.sample_workflows.hitl import UserInput
 from workflows.events import WorkflowIdleEvent
+from workflows.runtime.types.ticks import TickIdleRelease, TickStepResult
 
 REPLICA_SERVER_PATH = str(Path(__file__).parent / "fixtures" / "replica_server.py")
 WORKFLOW_PATH = "tests.fixtures.sample_workflows.hitl:TestWorkflow"
@@ -56,13 +59,8 @@ def _start_idle_server(
     ]
     if executor_id is not None:
         cmd.extend(["--executor-id", executor_id])
-    return subprocess.Popen(
-        cmd,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    # Let pytest capture the replica's logs. An unread pipe can block recovery.
+    return subprocess.Popen(cmd, text=True, start_new_session=True)
 
 
 def _stop_server(proc: subprocess.Popen[str]) -> None:
@@ -82,23 +80,18 @@ def _wait_for_server(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            stdout = proc.stdout.read() if proc.stdout else ""
             raise RuntimeError(
-                f"Server on port {port} exited with code {proc.returncode}\n"
-                f"output: {stdout}"
+                f"Server on port {port} exited with code {proc.returncode}"
             )
         try:
-            resp = httpx.get(f"http://localhost:{port}/workflows", timeout=2.0)
+            resp = httpx.get(f"http://127.0.0.1:{port}/workflows", timeout=2.0)
             if resp.status_code == 200:
                 return
-        except httpx.ConnectError:
+        except (httpx.ConnectError, httpx.ConnectTimeout):
             pass
         time.sleep(0.5)
-    proc.kill()
-    stdout = proc.stdout.read() if proc.stdout else ""
-    raise RuntimeError(
-        f"Server on port {port} did not start in {timeout}s\noutput: {stdout}"
-    )
+    _stop_server(proc)
+    raise RuntimeError(f"Server on port {port} did not start in {timeout}s")
 
 
 def _sqlite_db_path(db_url: str) -> str | None:
@@ -173,7 +166,7 @@ async def _run_idle_release_test(port: int, db_url: str) -> None:
     proc = _start_idle_server(port, db_url, IDLE_TIMEOUT)
     try:
         _wait_for_server(proc, port)
-        client = WorkflowClient(base_url=f"http://localhost:{port}")
+        client = WorkflowClient(base_url=f"http://127.0.0.1:{port}")
 
         # 1. Start workflow
         handler = await client.run_workflow_nowait("test")
@@ -279,19 +272,22 @@ async def test_idle_release_e2e_postgres(postgres_dsn: str) -> None:
 
 
 @pytest.mark.timeout(60)
-async def test_restart_and_recover_http_workflow(tmp_path: Path) -> None:
-    """Recovered startup workflow survives a restart and accepts input."""
-    port = 18012
+@pytest.mark.parametrize("release_after_restart", [False, True])
+async def test_restart_and_recover_http_workflow(
+    tmp_path: Path, unused_tcp_port: int, release_after_restart: bool
+) -> None:
+    """Accept input both during recovery and after a later idle release."""
+    port = unused_tcp_port
     db_path = tmp_path / "restart_recovery.sqlite3"
     db_url = f"sqlite+pysqlite:///{db_path}?check_same_thread=false"
 
     proc = _start_idle_server(
         port,
         db_url,
-        IDLE_TIMEOUT,
+        60.0,
         executor_id=RESTART_EXECUTOR_ID,
     )
-    client = WorkflowClient(base_url=f"http://localhost:{port}")
+    client = WorkflowClient(base_url=f"http://127.0.0.1:{port}")
     handler_id = ""
     run_id = ""
     try:
@@ -310,15 +306,25 @@ async def test_restart_and_recover_http_workflow(tmp_path: Path) -> None:
         last_sequence = stream.last_sequence
         await stream.aclose()
 
+        await _wait_for_table_value(
+            db_url, "run_lifecycle", "state", "run_id", run_id, "active"
+        )
+
         _stop_server(proc)
 
         proc = _start_idle_server(
             port,
             db_url,
-            IDLE_TIMEOUT,
+            IDLE_TIMEOUT if release_after_restart else 60.0,
             executor_id=RESTART_EXECUTOR_ID,
         )
         _wait_for_server(proc, port)
+
+        if release_after_restart:
+            # Make the next input rebuild state from the recovered journal.
+            await _wait_for_table_value(
+                db_url, "run_lifecycle", "state", "run_id", run_id, "released"
+            )
 
         recovered = await client.get_handler(handler_id)
         assert recovered.status == "running"
@@ -331,6 +337,16 @@ async def test_restart_and_recover_http_workflow(tmp_path: Path) -> None:
         completed = await client.get_handler(handler_id)
         assert completed.result is not None
         assert completed.result.value.get("result", {}).get("response") == "world"
+
+        store = SqliteWorkflowStore(str(db_path), auto_migrate=False)
+        ticks = [tick async for tick in stream_workflow_ticks(store, run_id)]
+        assert sum(isinstance(t, TickIdleRelease) for t in ticks) == int(
+            release_after_restart
+        )
+        assert [t.step_id.name for t in ticks if isinstance(t, TickStepResult)] == [
+            "ask",
+            "process",
+        ]
 
         resumed_stream = client.get_workflow_events(
             handler_id, after_sequence=last_sequence

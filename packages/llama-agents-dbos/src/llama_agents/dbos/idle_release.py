@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from typing import Any
 
@@ -53,9 +54,16 @@ from workflows.runtime.types.ticks import (
 from workflows.workflow import Workflow
 
 from dbos import DBOS
+from dbos._context import _clear_local_dbos_context
 from dbos._error import DBOSNonExistentWorkflowError
 
 logger = logging.getLogger(__name__)
+
+# The runtime decorators forward run_workflow synchronously. Only the DBOS
+# submission needs to know how many ticks were read for this resume.
+_resume_position: ContextVar[tuple[str, int] | None] = ContextVar(
+    "dbos_resume_position", default=None
+)
 
 
 # How long to wait before declaring a "releasing" state as crashed
@@ -209,7 +217,11 @@ class DBOSIdleReleaseDecorator(BaseRuntimeDecorator):
         super().untrack_workflow(workflow)
 
     def _spawn_task(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
-        task = asyncio.create_task(coro)
+        # The timer's status checks and sends are external to the workflow.
+        # Recording them as workflow steps changes the order on replay.
+        context = copy_context()
+        context.run(_clear_local_dbos_context)
+        task = asyncio.create_task(coro, context=context)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
@@ -288,18 +300,24 @@ class DBOSIdleReleaseDecorator(BaseRuntimeDecorator):
 
     async def _broker_state_from_ticks(
         self, workflow: Workflow, run_id: str
-    ) -> BrokerState:
-        """Rebuild BrokerState from persisted ticks."""
-        init_state = BrokerState.from_workflow(workflow)
-        return await rebuild_state_from_ticks_stream(
-            init_state,
-            stream_workflow_ticks(
+    ) -> tuple[BrokerState, int]:
+        """Rebuild the broker and count only ticks already in this run's log."""
+        count = 0
+
+        async def ticks() -> AsyncIterator[WorkflowTick]:
+            nonlocal count
+            async for tick in stream_workflow_ticks(
                 self._store,
                 run_id,
                 serializer=workflow.runtime.get_serializer(workflow),
-            ),
-            run_id=run_id,
+            ):
+                count += 1
+                yield tick
+
+        state = await rebuild_state_from_ticks_stream(
+            BrokerState.from_workflow(workflow), ticks(), run_id=run_id
         )
+        return state, count
 
     async def _await_old_workflow_for_resume(
         self, run_id: str, resume_claim: ResumeClaim
@@ -374,7 +392,7 @@ class DBOSIdleReleaseDecorator(BaseRuntimeDecorator):
             raise ValueError(f"Workflow {handler.workflow_name} not found")
 
         # Rebuild BrokerState from persisted ticks
-        init_state = await self._broker_state_from_ticks(workflow, run_id)
+        init_state, tick_start = await self._broker_state_from_ticks(workflow, run_id)
 
         # Include the pending tick in the rebuilt state so the control loop
         # has it queued before it starts processing.
@@ -420,13 +438,17 @@ class DBOSIdleReleaseDecorator(BaseRuntimeDecorator):
                 )
 
         # Start new workflow run with the same run_id.
-        new_adapter = self._decorated.run_workflow(
-            run_id,
-            workflow,
-            init_state,
-            serialized_state=serialized_state,
-            serializer=serializer,
-        )
+        token = _resume_position.set((run_id, tick_start))
+        try:
+            new_adapter = self._decorated.run_workflow(
+                run_id,
+                workflow,
+                init_state,
+                serialized_state=serialized_state,
+                serializer=serializer,
+            )
+        finally:
+            _resume_position.reset(token)
         if not await lifecycle.complete_resume(run_id, owner_claim.version):
             return None
 

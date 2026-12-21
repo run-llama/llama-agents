@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from dbos._context import DBOSContextEnsure, get_local_dbos_context
 from llama_agents.dbos.idle_release import (
     CRASH_TIMEOUT_SECONDS,
     DBOSIdleReleaseDecorator,
@@ -762,6 +764,22 @@ async def test_send_event_force_resumes_on_crash_timeout(
 
 
 @pytest.mark.asyncio()
+async def test_release_task_runs_outside_workflow_context(
+    decorator: DBOSIdleReleaseDecorator,
+) -> None:
+    trace = ContextVar[str]("trace")
+    trace.set("request")
+
+    async def check_context() -> None:
+        assert get_local_dbos_context() is None
+        assert trace.get() == "request"
+
+    with DBOSContextEnsure() as parent:
+        await decorator._spawn_task(check_context())
+        assert get_local_dbos_context() is parent
+
+
+@pytest.mark.asyncio()
 async def test_wait_receive_cancels_pending_release_timer(
     decorator: DBOSIdleReleaseDecorator, store: MemoryWorkflowStore
 ) -> None:
@@ -886,12 +904,17 @@ async def test_do_resume_refreshes_owner_before_purging_or_starting_replacement(
     )
     claim = await _claim_resume(lifecycle)
 
-    async def _rebuild_and_steal(workflow: Workflow, run_id: str) -> BrokerState:
+    rebuild = decorator._broker_state_from_ticks
+
+    async def _rebuild_and_steal(
+        workflow: Workflow, run_id: str
+    ) -> tuple[BrokerState, int]:
+        result = await rebuild(workflow, run_id)
         lifecycle._states[run_id] = (
             RunLifecycleState.resuming,
             datetime.now(timezone.utc),
         )
-        return BrokerState.from_workflow(workflow)
+        return result
 
     decorator._broker_state_from_ticks = AsyncMock(  # type: ignore[method-assign]
         side_effect=_rebuild_and_steal

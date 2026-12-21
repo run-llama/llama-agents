@@ -10,13 +10,15 @@ with durable execution backed by DBOS.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, TypedDict, cast
+from typing import Any, AsyncGenerator, Protocol, TypedDict, cast
 
 import asyncpg
 from llama_agents.client.protocol.serializable_events import (
@@ -25,7 +27,10 @@ from llama_agents.client.protocol.serializable_events import (
 from llama_agents.dbos._store import POSTGRES_MIGRATION_SOURCE, SQLITE_MIGRATION_SOURCE
 from llama_agents.server._pool import PoolProvider
 from llama_agents.server._runtime.event_interceptor import EventInterceptorDecorator
-from llama_agents.server._runtime.persistence_runtime import TickPersistenceDecorator
+from llama_agents.server._runtime.persistence_runtime import (
+    TickPersistenceDecorator,
+    _PersistenceInternalRunAdapter,
+)
 from llama_agents.server._store import (
     POSTGRES_MIGRATION_SOURCE as SERVER_POSTGRES_MIGRATION_SOURCE,
 )
@@ -38,6 +43,7 @@ from llama_agents.server._store.abstract_workflow_store import (
     PersistentHandler,
     StoredEvent,
     StoredTick,
+    stream_workflow_ticks,
 )
 from llama_agents.server._store.postgres.migrate import (
     run_migrations as pg_run_migrations,
@@ -88,7 +94,7 @@ from workflows.runtime.types.step_function import (
     as_step_worker_functions,
     create_workflow_run_function,
 )
-from workflows.runtime.types.ticks import WorkflowTick
+from workflows.runtime.types.ticks import WorkflowTick, WorkflowTickAdapter
 from workflows.workflow import Workflow
 
 from dbos import DBOS, Queue, SetWorkflowID, WorkflowHandleAsync
@@ -97,7 +103,7 @@ from dbos._dbos import _get_dbos_instance
 from dbos._error import DBOSNonExistentWorkflowError
 
 from .executor_lease import ExecutorLeaseManager
-from .idle_release import DBOSIdleReleaseDecorator
+from .idle_release import DBOSIdleReleaseDecorator, _resume_position
 from .journal.crud import (
     JOURNAL_TABLE_NAME,
     JournalCrud,
@@ -114,6 +120,17 @@ from .journal.task_journal import TaskJournal
 STATE_TABLE_NAME = "workflow_state"
 
 logger = logging.getLogger(__name__)
+
+
+class _DBOSControlLoop(Protocol):
+    async def __call__(
+        self,
+        init_state: BrokerState,
+        start_event: StartEvent | None,
+        tags: dict[str, Any],
+        *,
+        tick_start: int,
+    ) -> StopEvent: ...
 
 
 @dataclass
@@ -143,6 +160,108 @@ def _declare_workflow_queue(
             queue.worker_concurrency = worker_concurrency
             queue.polling_interval_sec = polling_interval_sec
         return queue
+
+
+@dataclass
+class _TickReplay:
+    """Read the committed suffix once, up to the first new tick."""
+
+    run_id: str | None
+    start: int
+    legacy: bool = False
+    saved: AsyncIterator[StoredTick] | None = None
+
+    async def finish(self) -> None:
+        if self.saved is not None and await anext(self.saved, None) is not None:
+            raise ValueError("DBOS execution ended before its tick journal")
+
+
+def _same_tick(row: StoredTick, tick: WorkflowTick, serializer: BaseSerializer) -> bool:
+    data = row.tick_data
+    if data.get("serialized_tick") == serializer.serialize(tick):
+        return True
+    with serializer.validation_context():
+        if "serialized_tick" in data:
+            data = serializer.deserialize(data["serialized_tick"])
+        prior = WorkflowTickAdapter.validate_python(data)
+    return json.dumps(prior.model_dump(mode="json"), sort_keys=True) == json.dumps(
+        tick.model_dump(mode="json"), sort_keys=True
+    )
+
+
+_tick_replay: ContextVar[_TickReplay | None] = ContextVar("tick_replay", default=None)
+
+
+class _DBOSPersistenceAdapter(_PersistenceInternalRunAdapter):
+    async def _legacy_position(self, counter: int, first: WorkflowTick) -> int:
+        # Older idle resumes reduced one extra input in memory. A snapshot
+        # imported into a new run can also carry a nonzero broker counter.
+        count = last_release = 0
+        session_start = None
+        async for tick in stream_workflow_ticks(
+            self._store, self.run_id, serializer=self._serializer
+        ):
+            if tick.type == "session_start":
+                session_start = count if tick == first else None
+            count += 1
+            if tick.type == "idle_release":
+                last_release = count
+        if not count:
+            return 0
+        if session_start is not None:
+            if last_release == count:
+                # An idle resume clears the task journal. A release delivered
+                # in this session already recorded a completed pull, even if
+                # the process stopped immediately after appending the tick.
+                internal = cast(InternalDBOSAdapter, self._decorated)
+                journal = internal._get_or_create_journal()
+                await journal.load()
+                if not journal.has_entries:
+                    return last_release
+            return session_start
+        # Workflows before 2.26 did not persist a broker counter.
+        return max(0, counter - 1) or last_release
+
+    async def _records(
+        self, replay: _TickReplay, first: WorkflowTick
+    ) -> AsyncIterator[StoredTick]:
+        start = replay.start
+        if replay.legacy:
+            start = await self._legacy_position(start, first)
+        expected = 0
+        run_id = self.run_id
+        async for row in self._store.stream_ticks(run_id):
+            if row.run_id != run_id or row.sequence != expected:
+                raise ValueError(f"Invalid DBOS tick sequence at {run_id}:{expected}")
+            expected += 1
+            if row.sequence >= start:
+                yield row
+        if expected < start:
+            raise ValueError(f"Truncated DBOS tick journal at {run_id}:{expected}")
+
+    async def on_tick(self, tick: WorkflowTick) -> None:
+        replay = _tick_replay.get()
+        if replay is not None and replay.run_id == self.run_id:
+            if replay.saved is None:
+                replay.saved = self._records(replay, tick)
+            row = await anext(replay.saved, None)
+            if row is not None:
+                if not _same_tick(row, tick, self._serializer):
+                    raise ValueError(
+                        f"DBOS tick diverged at {self.run_id}:{row.sequence}"
+                    )
+                await self._decorated.on_tick(tick)
+                return
+        await super().on_tick(tick)
+
+
+class _DBOSTickPersistence(TickPersistenceDecorator):
+    def get_internal_adapter(self, workflow: Workflow) -> InternalRunAdapter:
+        return _DBOSPersistenceAdapter(
+            self._decorated.get_internal_adapter(workflow),
+            self._store,
+            serializer=workflow.runtime.get_serializer(workflow),
+        )
 
 
 class DBOSWorkflowStore(AbstractWorkflowStore):
@@ -465,6 +584,7 @@ class DBOSRuntime(Runtime):
             init_state: BrokerState,
             start_event: StartEvent | None = None,
             tags: dict[str, Any] | None = None,
+            tick_start: int | None = None,
         ) -> StopEvent:
             if tags is None:
                 tags = {}
@@ -473,7 +593,20 @@ class DBOSRuntime(Runtime):
             if self._dsn is not None:
                 await self._ensure_pool()
             workflow_run_fn = create_workflow_run_function(workflow)
-            return await workflow_run_fn(init_state, start_event, tags)
+            replay = _TickReplay(
+                DBOS.workflow_id,
+                getattr(init_state, "journal_seq", 0)
+                if tick_start is None
+                else tick_start,
+                legacy=tick_start is None,
+            )
+            token = _tick_replay.set(replay)
+            try:
+                result = await workflow_run_fn(init_state, start_event, tags)
+                await replay.finish()
+                return result
+            finally:
+                _tick_replay.reset(token)
 
         # Wrap steps with stable names
         wrapped_steps: dict[str, StepWorkerFunction] = {
@@ -651,6 +784,10 @@ class DBOSRuntime(Runtime):
             )
 
         # Capture values needed in the async task closure
+        # The shared workflow protocol omits the DBOS-only replay position.
+        control_loop = cast(_DBOSControlLoop, registered.workflow_run_fn)
+        position = _resume_position.get()
+        tick_start = position[1] if position and position[0] == run_id else 0
         active_serializer = (
             serializer
             if serializer is not None
@@ -677,16 +814,18 @@ class DBOSRuntime(Runtime):
                 try:
                     if workflow._num_concurrent_runs is not None:
                         return await registered.queue.enqueue_async(
-                            registered.workflow_run_fn,
+                            control_loop,
                             init_state,
                             start_event,
                             get_dispatcher().capture_propagation_context(),
+                            tick_start=tick_start,
                         )
                     return await DBOS.start_workflow_async(
-                        registered.workflow_run_fn,
+                        control_loop,
                         init_state,
                         start_event,
                         get_dispatcher().capture_propagation_context(),
+                        tick_start=tick_start,
                     )
                 except Exception as e:
                     logger.error(
@@ -958,7 +1097,7 @@ class DBOSRuntime(Runtime):
         to ``WorkflowServer``.
         """
         store = self.create_workflow_store()
-        tick_persistence = TickPersistenceDecorator(self, store)
+        tick_persistence = _DBOSTickPersistence(self, store)
         return DBOSIdleReleaseDecorator(
             EventInterceptorDecorator(tick_persistence),
             store=store,
