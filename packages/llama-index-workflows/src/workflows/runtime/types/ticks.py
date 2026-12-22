@@ -147,6 +147,7 @@ class TickSessionStart(BaseModel):
     model_config = ConfigDict(frozen=True)
     type: Literal["session_start"] = "session_start"
     stamped_at: float | None = None
+    new_run: bool = False
 
 
 class TickIdleCheck(BaseModel):

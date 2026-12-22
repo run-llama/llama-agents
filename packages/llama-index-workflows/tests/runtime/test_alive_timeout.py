@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 
 import pytest
@@ -223,3 +224,46 @@ def test_wakeup_and_waiter_timeout_ticks_accrue_alive_budget() -> None:
 
     assert state.elapsed_alive == 2.0
     assert state.last_alive_stamp == 12.0
+
+
+def test_session_start_new_run_resets_elapsed_alive_tree_and_preserves_resume() -> None:
+    state = BrokerState.from_workflow(_AliveBudgetWorkflow())
+    child = BrokerState.from_workflow(_AliveBudgetWorkflow())
+    state.elapsed_alive = 4.0
+    child.elapsed_alive = 3.0
+    state.children["nested"] = child
+
+    resumed, _ = _reduce_tick(
+        TickSessionStart(stamped_at=50.0, new_run=False), state, 999.0
+    )
+    assert resumed.elapsed_alive == 4.0
+    assert resumed.children["nested"].elapsed_alive == 3.0
+    assert resumed.last_alive_stamp == 50.0
+
+    restarted, _ = _reduce_tick(
+        TickSessionStart(stamped_at=60.0, new_run=True), resumed, 999.0
+    )
+    assert restarted.elapsed_alive == 0.0
+    assert restarted.children["nested"].elapsed_alive == 0.0
+    assert restarted.last_alive_stamp == 60.0
+
+
+@pytest.mark.asyncio
+async def test_completed_context_reuse_and_snapshot_get_fresh_timeout() -> None:
+    class SlowWorkflow(Workflow):
+        @step
+        async def work(self, ev: StartEvent) -> StopEvent:
+            await asyncio.sleep(0.15)
+            return StopEvent(result="ok")
+
+    wf = SlowWorkflow(timeout=0.25)
+    ctx = Context(wf)
+
+    assert await wf.run(ctx=ctx) == "ok"
+    # Second run on the same completed context must get its own 0.25s budget
+    # rather than timing out after ~0.10s.
+    assert await wf.run(ctx=ctx) == "ok"
+
+    wf2 = SlowWorkflow(timeout=0.25)
+    ctx2 = Context.from_dict(wf2, ctx.to_dict())
+    assert await wf2.run(ctx=ctx2) == "ok"

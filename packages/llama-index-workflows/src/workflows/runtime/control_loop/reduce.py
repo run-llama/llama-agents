@@ -254,6 +254,13 @@ def _reset_alive_stamps(state: BrokerState, stamp: float | None) -> None:
     walk(state)
 
 
+def _reset_elapsed_alive(state: BrokerState) -> None:
+    """Reset every broker's spent alive-time budget when starting a new run."""
+    state.elapsed_alive = 0.0
+    for child in state.children.values():
+        _reset_elapsed_alive(child)
+
+
 def _reduce_tick(
     tick: WorkflowTick,
     init: BrokerState,
@@ -297,6 +304,8 @@ def _reduce_tick_body(
         # Re-emit pending deliveries. If replay delivers the original first,
         # the reducer drops this copy.
         commands.extend(_reemit_deliveries(state))
+        if tick.new_run:
+            _reset_elapsed_alive(state)
         _reset_alive_stamps(state, _tick_stamp(tick))
         return state, commands
     elif isinstance(tick, TickWaiterTimeout):
