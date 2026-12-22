@@ -461,7 +461,10 @@ class _ControlLoopRunner:
         # rewinds in-progress work from the previous session when it sees it. It
         # leads the journal so replay sees the boundary before any work of this
         # session.
-        self.tick_buffer.insert(0, TickSessionStart(stamped_at=start))
+        is_new_run = start_event is not None
+        self.tick_buffer.insert(
+            0, TickSessionStart(stamped_at=start, new_run=is_new_run)
+        )
 
         # Queue initial event
         if start_event is not None:
@@ -470,10 +473,11 @@ class _ControlLoopRunner:
         # Schedule the root timeout on its remaining alive-time budget. Across a
         # resume the root keeps the alive time it already spent (elapsed_alive),
         # instead of the old fresh-budget-per-resume reset; downtime is forgiven
-        # by the session-start marker. A fresh run has elapsed_alive == 0, so
-        # this is the full timeout.
+        # by the session-start marker. A new run (including reusing a completed
+        # context or snapshot) starts with a full timeout budget.
         if start_with_timeout and self.workflow._timeout is not None:
-            remaining = max(0.0, self.workflow._timeout - self.state.elapsed_alive)
+            elapsed = 0.0 if is_new_run else self.state.elapsed_alive
+            remaining = max(0.0, self.workflow._timeout - elapsed)
             timeout_tick = TickTimeout(timeout=self.workflow._timeout)
             if remaining <= 0:
                 self.tick_buffer.insert(1, timeout_tick)
