@@ -406,7 +406,7 @@ class AddWaiter(BaseModel, Generic[EventType]):
     def _serialize(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         # Always serialize requirements as {} and record whether they existed
-        data["has_requirements"] = bool(self.requirements)
+        data["has_requirements"] = bool(self.requirements or self.has_requirements)
         data["requirements"] = {}
         return data
 

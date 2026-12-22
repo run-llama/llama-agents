@@ -17,6 +17,7 @@ from workflows.events import (
     WorkflowIdleEvent,
 )
 from workflows.plugins.basic import BasicRuntime, JournalRecord
+from workflows.runtime.types.results import AddWaiter
 
 
 class GatherEvent(Event):
@@ -323,3 +324,18 @@ async def test_restored_journal_keeps_waiter_requirements(
 
     assert from_snapshot == [("a", 1), ("b", 2)]
     assert from_journal == from_snapshot
+
+
+def test_reserialized_replayed_waiter_keeps_has_requirements() -> None:
+    event_type = f"{WaiterAnswer.__module__}.{WaiterAnswer.__name__}"
+    waiter = AddWaiter.model_validate(
+        {
+            "waiter_id": "a",
+            "requirements": {},
+            "event_type": event_type,
+            "has_requirements": True,
+        }
+    )
+
+    assert waiter.has_requirements is True
+    assert waiter.model_dump()["has_requirements"] is True
