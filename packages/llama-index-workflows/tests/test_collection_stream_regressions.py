@@ -237,6 +237,48 @@ async def test_concurrent_collect_invocations_keep_distinct_implicit_waiters() -
 # ---------------------------------------------------------------------------
 
 
+class _RecoveredTaskFlow(Workflow):
+    @step
+    async def start(self, ev: StartEvent) -> list[Task]:
+        return [Task(n=1)]
+
+    @step
+    async def work(self, ev: Task) -> StopEvent:
+        raise RuntimeError("boom")
+
+    @catch_error(for_steps=["work"])
+    async def recover(self, ev: StepFailedEvent) -> Done:
+        return Done(n=2)
+
+
+async def test_recovery_can_join_another_event_in_the_same_stream() -> None:
+    class WF(_RecoveredTaskFlow):
+        @step
+        async def join(self, task: Task, done: Done) -> StopEvent:
+            return StopEvent(result=task.n + done.n)
+
+    assert await _run(WF(timeout=8)) == 3
+
+
+def test_recovery_inside_stream_cannot_supply_top_level_join() -> None:
+    class WF(_RecoveredTaskFlow):
+        @step
+        async def join(self, start: StartEvent, done: Done) -> StopEvent:
+            return StopEvent(result=done.n)
+
+    with pytest.raises(WorkflowValidationError, match="common stream level"):
+        WF()._validate()
+
+
+async def test_stream_can_collect_events_produced_only_by_recovery() -> None:
+    class WF(_RecoveredTaskFlow):
+        @step
+        async def join(self, events: list[Done]) -> StopEvent:
+            return StopEvent(result=[e.n for e in events])
+
+    assert await _run(WF(timeout=8)) == [2]
+
+
 async def test_catch_error_recovery_rejoins_stream() -> None:
     """A member recovered by @catch_error rejoins the stream and makes the join.
 
