@@ -2,4 +2,4 @@
 "llama-index-workflows": patch
 ---
 
-Preserve subclass types and declared fields when serializing DictState.
+Preserve DictState subclass fields and dynamic values through snapshots and checkpoint patches.
