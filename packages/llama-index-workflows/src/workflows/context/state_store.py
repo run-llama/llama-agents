@@ -235,7 +235,12 @@ def serialize_dict_state_data(
                 )
                 continue
             raise ValueError(f"Failed to serialize state value for key {key}: {e}")
-    return {"_data": serialized_data}
+    data: dict[str, Any] = {"_data": serialized_data}
+    if type(state) is not DictState:
+        # Preserve declared fields separately so dynamic values still use per-key encoding.
+        with state._without_dynamic_data():
+            data["_model"] = serializer.serialize(state)
+    return data
 
 
 def encode_state(
@@ -287,7 +292,9 @@ def decode_state_tree(
         return serializer.deserialize(json.dumps(tree))
 
     if state_data[STATE_TREE_KEY] == "dict":
-        return DictState(_data={k: decode(v) for k, v in state_data["_data"].items()})
+        if "_data" not in state_data:
+            raise KeyError("_data")
+        return deserialize_dict_state_data(state_data, serializer, decode=decode)
     value = decode({k: v for k, v in state_data.items() if k != STATE_TREE_KEY})
     if not isinstance(value, BaseModel):
         raise ValueError(f"State tree decoded to {type(value).__name__}, not a model")
@@ -1306,6 +1313,7 @@ class InMemoryStateStore(StateStoreFacade[MODEL_T]):
 def deserialize_dict_state_data(
     data: dict[str, Any],
     serializer: BaseSerializer,
+    decode: Callable[[Any], Any] | None = None,
 ) -> DictState:
     """Deserialize DictState from {"_data": {...}} format.
 
@@ -1319,14 +1327,19 @@ def deserialize_dict_state_data(
     Raises:
         ValueError: If deserialization fails for any key.
     """
+    decode = decode or serializer.deserialize
+    state = serializer.deserialize(data["_model"]) if "_model" in data else DictState()
+    if not isinstance(state, DictState):
+        raise ValueError("DictState payload contains a non-DictState model")
     _data_serialized = data.get("_data", {})
     deserialized_data = {}
     for key, value in _data_serialized.items():
         try:
-            deserialized_data[key] = serializer.deserialize(value)
+            deserialized_data[key] = decode(value)
         except Exception as e:
             raise ValueError(f"Failed to deserialize state value for key {key}: {e}")
-    return DictState(_data=deserialized_data)
+    state._data = deserialized_data
+    return state
 
 
 def deserialize_state_from_dict(
@@ -1651,7 +1664,7 @@ class StateCheckpoint:
         root = _PatchLocation(("state_data",))
         if old is new:
             return []
-        if type(old) is type(new) and isinstance(new, DictState):
+        if type(old) is type(new) and type(new) is DictState:
             walk.diff_dict(
                 self._encodable(cast(DictState, old)._data),
                 self._encodable(new._data),
