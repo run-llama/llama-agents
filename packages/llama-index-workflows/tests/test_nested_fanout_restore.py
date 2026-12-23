@@ -15,6 +15,7 @@ See https://github.com/run-llama/llama_index/issues/23515
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 
 import pytest
 from workflows import Context, Workflow, step
@@ -152,3 +153,67 @@ async def test_nested_fanout_in_place_and_restored_at_every_idle() -> None:
     for restore in (False, True):
         result = await asyncio.wait_for(_run(restore), timeout=10)
         assert result == ["LeftDone", "RightDone"]
+
+
+class ThreeWaiters(Workflow):
+    @step
+    async def start(self, ev: StartEvent) -> list[A | B | Right]:
+        return [A(), B(), Right()]
+
+    @step
+    async def a(self, ctx: Context, ev: A) -> ADone:
+        await _wait(ctx, "a")
+        return ADone()
+
+    @step
+    async def b(self, ctx: Context, ev: B) -> BDone:
+        await _wait(ctx, "b")
+        return BDone()
+
+    @step
+    async def c(self, ctx: Context, ev: Right) -> RightDone:
+        await _wait(ctx, "c")
+        return RightDone()
+
+    @step
+    async def join(self, events: list[ADone | BDone | RightDone]) -> StopEvent:
+        return StopEvent(result=sorted(type(item).__name__ for item in events))
+
+
+async def _until_idle(stream: AsyncIterator[Event]) -> None:
+    async for item in stream:
+        if isinstance(item, WorkflowIdleEvent):
+            return
+    raise AssertionError("workflow ended before the expected idle point")
+
+
+@pytest.mark.parametrize("duplicates", [1, 3])
+async def test_duplicate_reply_before_valid_reply_survives_restore_at_idle(
+    duplicates: int,
+) -> None:
+    # A duplicate reply for a completed waiter, immediately followed by a
+    # valid reply for another waiter: harvesting the duplicate must not let
+    # idle publish before the valid reply is journaled, or a snapshot taken
+    # at that idle point loses it.
+    workflow = ThreeWaiters(timeout=None)
+    handler = workflow.run()
+    await _until_idle(handler.stream_events(expose_internal=True))
+    handler.ctx.send_event(Reply(waiter="a"))
+    await _until_idle(handler.stream_events(expose_internal=True))
+    for _ in range(duplicates):
+        handler.ctx.send_event(Reply(waiter="a"))
+    handler.ctx.send_event(Reply(waiter="b"))
+    await _until_idle(handler.stream_events(expose_internal=True))
+
+    saved = handler.ctx.to_dict()
+    await handler.cancel_run()
+    try:
+        await handler
+    except BaseException:
+        pass
+    workflow = ThreeWaiters(timeout=None)
+    handler = workflow.run(ctx=Context.from_dict(workflow, saved))
+    await _until_idle(handler.stream_events(expose_internal=True))
+    handler.ctx.send_event(Reply(waiter="c"))
+    result = await asyncio.wait_for(handler, timeout=10)
+    assert result == ["ADone", "BDone", "RightDone"]

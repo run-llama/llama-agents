@@ -484,6 +484,7 @@ class _ControlLoopRunner:
 
                 # optimization, only reload "now" if any work was done
                 was_buffered = bool(self.tick_buffer)
+                deferred_idle_check = False
                 # Drain and process buffered ticks first (from rehydration, queue_tick, etc.)
                 while self.tick_buffer:
                     tick = self.tick_buffer.pop(0)
@@ -491,6 +492,28 @@ class _ControlLoopRunner:
                         if self.tick_buffer:
                             self.tick_buffer.append(tick)
                             continue
+                        if pull_task is None:
+                            # No pull is in flight, so an external tick
+                            # already queued in the adapter is invisible
+                            # here: harvesting the previous pull (e.g. a
+                            # duplicate reply) cleared it, and a valid
+                            # tick queued right behind it would still be
+                            # outside the journal if idle were published
+                            # now, so a snapshot at this idle point would
+                            # lose it. Defer the idle check by one cycle
+                            # and start the next pull through
+                            # wait_for_next_task with a zero timeout below,
+                            # so a queued tick is fetched and reduced
+                            # first. Polling wait_receive(0) directly is
+                            # not an option: durable adapters may clamp a
+                            # zero receive timeout to a long durable wait.
+                            # This starts the same pull, with the same
+                            # sequence, that the next cycle would start
+                            # anyway; it only moves it ahead of the idle
+                            # tick.
+                            self.tick_buffer.append(tick)
+                            deferred_idle_check = True
+                            break
                         # Broker state alone cannot see an external tick
                         # the pull task has already fetched: workers
                         # outrank the pull, so a fetched tick can sit
@@ -527,8 +550,10 @@ class _ControlLoopRunner:
                 if was_buffered:
                     now = await self.adapter.get_now()
 
-                # Calculate timeout for next scheduled wakeup
-                timeout = self.next_wakeup_timeout(now)
+                # Calculate timeout for next scheduled wakeup. A deferred
+                # idle check probes with a zero timeout instead: starting
+                # the pull is the point, not waiting on it.
+                timeout = 0.0 if deferred_idle_check else self.next_wakeup_timeout(now)
 
                 # Build pending list: new workers + pull if needed
                 pending: list[PendingStart] = list(self._pending_workers)
