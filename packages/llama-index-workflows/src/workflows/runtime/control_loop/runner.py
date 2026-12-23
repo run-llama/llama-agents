@@ -522,25 +522,22 @@ class _ControlLoopRunner:
                         # would let a snapshot taken at the idle point
                         # lose that tick (it is not journaled yet), and a
                         # restore from the snapshot would never see the
-                        # event. Harvest a completed pull first and let
-                        # its tick reduce before the idle check runs.
+                        # event. Let the completed pull reduce before the
+                        # idle check runs -- but leave it for
+                        # wait_for_next_task to select rather than reading
+                        # pull_task.result() here: durable adapters advance
+                        # their replay cursor when they select a completed
+                        # pull, so harvesting it directly would reduce the
+                        # tick while the cursor still points at that pull
+                        # and desync replay.
                         if pull_task is not None and not pull_task.done():
                             # Give a pull whose tick is already queued a
                             # turn to fetch it before declaring idle.
                             await asyncio.sleep(0)
                         if pull_task is not None and pull_task.done():
-                            harvested: WorkflowTick | None = None
-                            try:
-                                harvested = pull_task.result()
-                            except asyncio.CancelledError:
-                                pass
-                            except Exception:
-                                logger.exception("Pull task failed", exc_info=True)
-                            pull_task = None
-                            if harvested is not None:
-                                self.tick_buffer.append(harvested)
                             self.tick_buffer.append(tick)
-                            continue
+                            deferred_idle_check = True
+                            break
                         self._idle_check_pending = False
                     result = await self._process_tick(tick)
                     if result is not None:

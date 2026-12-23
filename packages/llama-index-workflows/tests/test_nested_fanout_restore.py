@@ -217,3 +217,62 @@ async def test_duplicate_reply_before_valid_reply_survives_restore_at_idle(
     handler.ctx.send_event(Reply(waiter="c"))
     result = await asyncio.wait_for(handler, timeout=10)
     assert result == ["ADone", "BDone", "RightDone"]
+
+
+async def test_completed_pull_is_selected_through_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Durable adapters advance their replay cursor when wait_for_next_task
+    # selects a completed pull. The runner must not harvest a completed
+    # pull directly during the idle check, or the cursor stays behind the
+    # tick that was reduced and replay desyncs.
+    from workflows.plugins.basic import InternalAsyncioAdapter
+    from workflows.runtime.types.named_task import NamedTask, PendingStart, PullTask
+    from workflows.runtime.types.plugin import WaitForNextTaskResult
+
+    started_pulls: list[asyncio.Task[object]] = []
+    selected: list[asyncio.Task[object]] = []
+    original = InternalAsyncioAdapter.wait_for_next_task
+
+    suppressed = False
+
+    async def tracking_wait(
+        self: InternalAsyncioAdapter,
+        running: list[NamedTask],
+        pending: list[PendingStart],
+        timeout: float | None = None,
+    ) -> WaitForNextTaskResult:
+        nonlocal suppressed
+        result = await original(self, running, pending, timeout)
+        if timeout == 0 and not suppressed and result.completed is not None:
+            # A durable adapter may report a timeout before observing the
+            # pull completion; selection (and its cursor advance) then
+            # happens on a later wait_for_next_task call.
+            suppressed = True
+            result = WaitForNextTaskResult(None, result.started)
+        started_pulls.extend(
+            named.task for named in result.started if isinstance(named, PullTask)
+        )
+        if result.completed is not None:
+            selected.append(result.completed)
+        return result
+
+    monkeypatch.setattr(InternalAsyncioAdapter, "wait_for_next_task", tracking_wait)
+
+    workflow = ThreeWaiters(timeout=None)
+    handler = workflow.run()
+    await _until_idle(handler.stream_events(expose_internal=True))
+    handler.ctx.send_event(Reply(waiter="a"))
+    await _until_idle(handler.stream_events(expose_internal=True))
+    handler.ctx.send_event(Reply(waiter="a"))  # duplicate for completed waiter
+    handler.ctx.send_event(Reply(waiter="b"))
+    await _until_idle(handler.stream_events(expose_internal=True))
+    handler.ctx.send_event(Reply(waiter="c"))
+    result = await asyncio.wait_for(handler, timeout=10)
+    assert result == ["ADone", "BDone", "RightDone"]
+
+    completed_pulls = [
+        task for task in started_pulls if task.done() and not task.cancelled()
+    ]
+    assert completed_pulls
+    assert all(task in selected for task in completed_pulls)
