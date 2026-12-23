@@ -1505,17 +1505,21 @@ def _resolve_waiters(
     path: tuple[str, ...],
     now_seconds: float,
 ) -> tuple[list[WorkflowCommand], set[StepId]]:
-    """Resolve any waiters the event satisfies, resuming their work items.
+    """Resolve the first pending waiter the event satisfies, then resume it.
 
-    Returns the emitted commands plus the set of steps woken via waiter
-    resolution, so the routing pass can skip them and avoid double-processing
-    the same delivery as a normally-accepted event.
+    One event is consumed by at most one waiter. Already resolved or timed-out
+    waiters are skipped so a later matching event can wake the next pending
+    waiter. Returns the emitted commands plus the set of steps woken via
+    waiter resolution, so the routing pass can skip them and avoid
+    double-processing the same delivery as a normally-accepted event.
     """
     commands: list[WorkflowCommand] = []
     waiter_resolved_steps: set[StepId] = set()
     for step_id, step_config in state.config.steps.items():
         wait_conditions = state.workers[step_id].collected_waiters
         for wait_condition in wait_conditions:
+            if wait_condition.resolved_event is not None or wait_condition.timed_out:
+                continue
             is_match = event_matches(
                 tick.event,
                 wait_condition.waiting_for_event,
@@ -1545,6 +1549,7 @@ def _resolve_waiters(
                         now_seconds,
                     )
                 )
+                return commands, waiter_resolved_steps
     return commands, waiter_resolved_steps
 
 
