@@ -532,6 +532,51 @@ def test_waiter_resolution(base_state: BrokerState) -> None:
     assert any(c.event == original_event for c in run_cmds)
 
 
+def test_one_event_resolves_at_most_one_matching_waiter(
+    base_state: BrokerState,
+) -> None:
+    """A matching event resolves the first pending waiter and leaves the rest."""
+    first = StepWorkerWaiter(
+        waiter_id="w1",
+        event=MyTestEvent(value=1),
+        waiting_for_event=OtherEvent,
+        requirements={"data": "expected"},
+        has_requirements=True,
+        resolved_event=None,
+    )
+    second = StepWorkerWaiter(
+        waiter_id="w2",
+        event=MyTestEvent(value=2),
+        waiting_for_event=OtherEvent,
+        requirements={"data": "expected"},
+        has_requirements=True,
+        resolved_event=None,
+    )
+    base_state.workers[TEST_STEP_ID].collected_waiters.extend([first, second])
+    base_state.workers[TEST_STEP_ID].config.num_workers = 2
+    base_state.config.steps[TEST_STEP_ID].num_workers = 2
+
+    first_event = OtherEvent(data="expected")
+    after_first, first_commands = _process_add_event_tick(
+        TickAddEvent(event=first_event), base_state, now_seconds=100.0
+    )
+    waiters = after_first.workers[TEST_STEP_ID].collected_waiters
+    assert waiters[0].resolved_event is first_event
+    assert waiters[1].resolved_event is None
+    first_runs = [c for c in first_commands if isinstance(c, CommandRunWorker)]
+    assert [c.event for c in first_runs] == [MyTestEvent(value=1)]
+
+    second_event = OtherEvent(data="expected")
+    after_second, second_commands = _process_add_event_tick(
+        TickAddEvent(event=second_event), after_first, now_seconds=101.0
+    )
+    waiters = after_second.workers[TEST_STEP_ID].collected_waiters
+    assert waiters[0].resolved_event is first_event
+    assert waiters[1].resolved_event is second_event
+    second_runs = [c for c in second_commands if isinstance(c, CommandRunWorker)]
+    assert [c.event for c in second_runs] == [MyTestEvent(value=2)]
+
+
 def test_step_state_changed_names(base_state: BrokerState) -> None:
     """Verify input/output event names on StepStateChanged use actual event types."""
     input_ev = MyTestEvent(value=7)

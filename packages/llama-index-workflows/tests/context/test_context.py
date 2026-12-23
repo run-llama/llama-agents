@@ -679,7 +679,10 @@ async def test_parallel_implicit_waiters_are_not_collapsed() -> None:
         if isinstance(ev, InputRequiredEvent):
             prefixes.add(ev.prefix)
             if len(prefixes) == 3:
-                handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+                for _ in prefixes:
+                    handler.ctx.send_event(
+                        HumanResponseEvent(response="approved")  # type: ignore
+                    )
                 break
 
     assert prefixes == {"approve a", "approve b", "approve c"}
@@ -737,7 +740,10 @@ async def test_parallel_identical_implicit_waiters_are_not_collapsed() -> None:
         if isinstance(ev, InputRequiredEvent):
             input_required_count += 1
             if input_required_count == 3:
-                handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+                for _ in range(3):
+                    handler.ctx.send_event(
+                        HumanResponseEvent(response="approved")  # type: ignore
+                    )
                 break
 
     assert input_required_count == 3
@@ -772,13 +778,96 @@ async def test_parallel_implicit_waiters_survive_snapshot_resume() -> None:
     await handler.cancel_run()
 
     resumed = workflow.run(ctx=Context.from_dict(workflow, ctx_dict))
-    resumed.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+    for _ in range(3):
+        resumed.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
     result = await resumed
     assert result == [
         ("a", "approved"),
         ("b", "approved"),
         ("c", "approved"),
     ]
+
+
+class ParallelApprovalKick(Event):
+    name: str
+
+
+class ParallelApprovalDone(Event):
+    name: str
+    response: str
+
+
+@pytest.mark.asyncio
+async def test_parallel_waiters_each_receive_their_own_human_response() -> None:
+    """One HumanResponseEvent resolves at most one matching waiter.
+
+    Two parallel approvals with the same event type and requirements must be
+    answered separately. Approving the first prompt and rejecting the second
+    must deliver each answer to its own waiter, in prompt order, and the
+    rejected call must not run.
+    """
+    executed: list[str] = []
+
+    class ParallelApprovalWorkflow(Workflow):
+        @step
+        async def dispatch(self, ctx: Context, ev: StartEvent) -> ParallelApprovalKick:
+            ctx.send_event(ParallelApprovalKick(name="alice"))
+            ctx.send_event(ParallelApprovalKick(name="mallory"))
+            return None  # type: ignore
+
+        @step(num_workers=2)
+        async def approve(
+            self, ctx: Context, ev: ParallelApprovalKick
+        ) -> ParallelApprovalDone:
+            response = await ctx.wait_for_event(
+                HumanResponseEvent,
+                requirements={"user_name": "Laurie"},
+                waiter_event=InputRequiredEvent.model_validate(
+                    {
+                        "prefix": f"approve {ev.name}",
+                        "user_name": "Laurie",
+                    }
+                ),
+            )
+            if response.response == "yes":
+                executed.append(ev.name)
+            return ParallelApprovalDone(name=ev.name, response=response.response)
+
+        @step
+        async def collect(self, ctx: Context, ev: ParallelApprovalDone) -> StopEvent:
+            events: list[ParallelApprovalDone] | None = ctx.collect_events(  # type: ignore
+                ev, [ParallelApprovalDone, ParallelApprovalDone]
+            )
+            if events is None:
+                return None  # type: ignore
+            return StopEvent(result=sorted((e.name, e.response) for e in events))
+
+    workflow = ParallelApprovalWorkflow(timeout=2.0)
+    handler = workflow.run()
+    prompts: list[str] = []
+
+    async for ev in handler.stream_events():
+        if isinstance(ev, InputRequiredEvent):
+            prompts.append(ev.prefix)
+            if len(prompts) == 2:
+                handler.ctx.send_event(
+                    HumanResponseEvent.model_validate(
+                        {"response": "yes", "user_name": "Laurie"}
+                    )
+                )
+                handler.ctx.send_event(
+                    HumanResponseEvent.model_validate(
+                        {"response": "no", "user_name": "Laurie"}
+                    )
+                )
+                break
+
+    result = await handler
+    first = prompts[0].removeprefix("approve ")
+    second = prompts[1].removeprefix("approve ")
+    assert set(prompts) == {"approve alice", "approve mallory"}
+    assert dict(result) == {first: "yes", second: "no"}
+    assert executed == [first]
 
 
 @pytest.mark.asyncio

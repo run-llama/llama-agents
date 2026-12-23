@@ -225,6 +225,7 @@ async def test_concurrent_collect_invocations_keep_distinct_implicit_waiters() -
             prompts += 1
             if prompts == 2:
                 handler.ctx.send_event(HumanResponseEvent(response="7"))  # type: ignore
+                handler.ctx.send_event(HumanResponseEvent(response="7"))  # type: ignore
                 break
 
     assert prompts == 2
