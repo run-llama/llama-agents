@@ -500,6 +500,7 @@ class _ControlLoopRunner:
 
                 # optimization, only reload "now" if any work was done
                 was_buffered = bool(self.tick_buffer)
+                deferred_idle_check = False
                 # Drain and process buffered ticks first (from rehydration, queue_tick, etc.)
                 while self.tick_buffer:
                     tick = self.tick_buffer.pop(0)
@@ -507,6 +508,68 @@ class _ControlLoopRunner:
                         if self.tick_buffer:
                             self.tick_buffer.append(tick)
                             continue
+                        if pull_task is None and self.adapter.supports_early_pulls:
+                            # No pull is in flight, so an external tick
+                            # already queued in the adapter is invisible
+                            # here: harvesting the previous pull (e.g. a
+                            # duplicate reply) cleared it, and a valid
+                            # tick queued right behind it would still be
+                            # outside the journal if idle were published
+                            # now, so a snapshot at this idle point would
+                            # lose it. Defer the idle check by one cycle
+                            # and start the next pull through
+                            # wait_for_next_task with a zero timeout below,
+                            # so a queued tick is fetched and reduced
+                            # first. Polling wait_receive(0) directly is
+                            # not an option: durable adapters may clamp a
+                            # zero receive timeout to a long durable wait.
+                            # This starts the same pull, with the same
+                            # sequence, that the next cycle would start
+                            # anyway; it only moves it ahead of the idle
+                            # tick. Early pulls are limited to adapters
+                            # that opt in (the in-memory adapter): for
+                            # durable adapters the pull start/selection
+                            # order is replay-visible, so they keep the
+                            # previous idle behavior until both replay
+                            # directions are verified to preserve the
+                            # recorded tick order.
+                            self.tick_buffer.append(tick)
+                            deferred_idle_check = True
+                            break
+                        # Broker state alone cannot see an external tick
+                        # the pull task has already fetched: workers
+                        # outrank the pull, so a fetched tick can sit
+                        # uncollected across several iterations while the
+                        # broker drains to quiescent. Publishing idle then
+                        # would let a snapshot taken at the idle point
+                        # lose that tick (it is not journaled yet), and a
+                        # restore from the snapshot would never see the
+                        # event. Let the completed pull reduce before the
+                        # idle check runs -- but leave it for
+                        # wait_for_next_task to select rather than reading
+                        # pull_task.result() here: durable adapters advance
+                        # their replay cursor when they select a completed
+                        # pull, so harvesting it directly would reduce the
+                        # tick while the cursor still points at that pull
+                        # and desync replay.
+                        #
+                        # Like the early pull above, this in-flight check
+                        # is limited to adapters that opt in. For other
+                        # adapters it changes the idle/tick order versus
+                        # the previous behavior (a queued external tick
+                        # can reduce before idle is published, depending
+                        # on receive timing), which is replay-visible;
+                        # they keep the previous idle-first order until
+                        # both replay directions are verified.
+                        if self.adapter.supports_early_pulls:
+                            if pull_task is not None and not pull_task.done():
+                                # Give a pull whose tick is already queued
+                                # a turn to fetch it before declaring idle.
+                                await asyncio.sleep(0)
+                            if pull_task is not None and pull_task.done():
+                                self.tick_buffer.append(tick)
+                                deferred_idle_check = True
+                                break
                         self._idle_check_pending = False
                     result = await self._process_tick(tick)
                     if result is not None:
@@ -516,8 +579,10 @@ class _ControlLoopRunner:
                 if was_buffered:
                     now = await self.adapter.get_now()
 
-                # Calculate timeout for next scheduled wakeup
-                timeout = self.next_wakeup_timeout(now)
+                # Calculate timeout for next scheduled wakeup. A deferred
+                # idle check probes with a zero timeout instead: starting
+                # the pull is the point, not waiting on it.
+                timeout = 0.0 if deferred_idle_check else self.next_wakeup_timeout(now)
 
                 # Build pending list: new workers + pull if needed
                 pending: list[PendingStart] = list(self._pending_workers)
