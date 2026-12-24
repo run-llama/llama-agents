@@ -1503,3 +1503,104 @@ async def test_external_event_not_double_routed_when_waiter_exists(
     assert step_run_count == 2, (
         f"handle_input should run exactly twice, but ran {step_run_count} times"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_waiter_id", [None, "approval"])
+async def test_waiter_id_correlation_ignores_late_response_after_timeout(
+    explicit_waiter_id: str | None,
+) -> None:
+    """A late response carrying a timed-out request's waiter_id must not resolve the next pending waiter."""
+
+    class ApprovalStepEvent(Event):
+        target: str
+
+    class ApprovalWorkflow(Workflow):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.approved: list[str] = []
+            self.outcomes: list[tuple[str, str]] = []
+
+        @step
+        async def start(self, ev: StartEvent, ctx: Context) -> ApprovalStepEvent:
+            return ApprovalStepEvent(target="A")
+
+        @step
+        async def approve(
+            self, ev: ApprovalStepEvent, ctx: Context
+        ) -> ApprovalStepEvent | StopEvent:
+            request = InputRequiredEvent(
+                prefix=f"Approve {ev.target}?", target=ev.target
+            )
+            try:
+                answer = await ctx.wait_for_event(
+                    HumanResponseEvent,
+                    waiter_event=request,
+                    waiter_id=explicit_waiter_id,
+                    timeout=0.05,
+                )
+            except asyncio.TimeoutError:
+                self.outcomes.append((ev.target, "timeout"))
+                if ev.target == "A":
+                    return ApprovalStepEvent(target="B")
+                return StopEvent(result=self.approved)
+
+            self.outcomes.append((ev.target, answer.response))
+            if answer.response == "yes":
+                self.approved.append(ev.target)
+            return StopEvent(result=self.approved)
+
+    wf = ApprovalWorkflow(timeout=5.0)
+    handler = wf.run()
+
+    seen_waiter_ids: dict[str, str] = {}
+    async for ev in handler.stream_events():
+        if isinstance(ev, InputRequiredEvent):
+            waiter_id = getattr(ev, "waiter_id", None)
+            assert isinstance(waiter_id, str) and waiter_id
+            seen_waiter_ids[ev.target] = waiter_id
+            if ev.target == "B":
+                # Late "yes" for timed-out request A arrives while B is pending.
+                handler.ctx.send_event(
+                    HumanResponseEvent(
+                        response="yes",
+                        target="A",
+                        waiter_id=seen_waiter_ids["A"],
+                    )
+                )
+
+    result = await handler
+    assert result == []
+    assert wf.approved == []
+    assert wf.outcomes == [("A", "timeout"), ("B", "timeout")]
+    assert seen_waiter_ids["A"] != seen_waiter_ids["B"]
+
+
+@pytest.mark.asyncio
+async def test_waiter_id_correlation_resolves_matching_pending_waiter() -> None:
+    """A response echoing the active request's waiter_id resolves that waiter."""
+
+    class SingleApprovalWorkflow(Workflow):
+        @step
+        async def approve(self, ev: StartEvent, ctx: Context) -> StopEvent:
+            answer = await ctx.wait_for_event(
+                HumanResponseEvent,
+                waiter_event=InputRequiredEvent(prefix="Approve?"),
+                waiter_id="approval",
+                timeout=2.0,
+            )
+            return StopEvent(result=answer.response)
+
+    wf = SingleApprovalWorkflow(timeout=5.0)
+    handler = wf.run()
+
+    async for ev in handler.stream_events():
+        if isinstance(ev, InputRequiredEvent):
+            waiter_id = getattr(ev, "waiter_id", None)
+            assert isinstance(waiter_id, str) and waiter_id
+            handler.ctx.send_event(
+                HumanResponseEvent(response="approved", waiter_id=waiter_id)
+            )
+
+    result = await handler
+    assert result == "approved"

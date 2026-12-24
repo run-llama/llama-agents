@@ -964,7 +964,13 @@ def _apply_step_result(
         else:
             worker_state.collected_waiters.append(new_waiter)
             if result.waiter_event:
-                acc.commands.append(CommandPublishEvent(event=result.waiter_event))
+                waiter_event = result.waiter_event
+                if getattr(waiter_event, "waiter_id", None) is None:
+                    waiter_event = waiter_event.model_copy(deep=True)
+                    waiter_event.waiter_id = _waiter_correlation_id(
+                        result.waiter_id, this_execution.work_item_id
+                    )
+                acc.commands.append(CommandPublishEvent(event=waiter_event))
             if result.timeout is not None:
                 acc.commands.append(
                     CommandScheduleWaiterTimeout(
@@ -1499,6 +1505,13 @@ def _redeliver_collection_payload(
     )
 
 
+def _waiter_correlation_id(waiter_id: str, work_item_id: str | None) -> str:
+    """Return a per-wait correlation identifier for waiter_event / response matching."""
+    if work_item_id is None or waiter_id.endswith(f"_{work_item_id}"):
+        return waiter_id
+    return f"{waiter_id}_{work_item_id}"
+
+
 def _resolve_waiters(
     tick: TickAddEvent,
     state: BrokerState,
@@ -1513,9 +1526,24 @@ def _resolve_waiters(
     """
     commands: list[WorkflowCommand] = []
     waiter_resolved_steps: set[StepId] = set()
+    event_waiter_id = getattr(tick.event, "waiter_id", None)
     for step_id, step_config in state.config.steps.items():
         wait_conditions = state.workers[step_id].collected_waiters
         for wait_condition in wait_conditions:
+            if wait_condition.resolved_event is not None or wait_condition.timed_out:
+                continue
+            if (
+                event_waiter_id is not None
+                and "waiter_id" not in wait_condition.requirements
+                and event_waiter_id
+                not in (
+                    wait_condition.waiter_id,
+                    _waiter_correlation_id(
+                        wait_condition.waiter_id, wait_condition.work_item_id
+                    ),
+                )
+            ):
+                continue
             is_match = event_matches(
                 tick.event,
                 wait_condition.waiting_for_event,
