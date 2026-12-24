@@ -125,6 +125,9 @@ class InternalAsyncioAdapter(InternalRunAdapter, SnapshottableAdapter):
     and manage timing. Also supports snapshotting for debugging/replay.
     """
 
+    # In-memory queues: starting a pull early has no replay cursor to desync.
+    supports_early_pulls = True
+
     def __init__(self, queues: AsyncioAdapterQueues) -> None:
         self._queues = queues
 

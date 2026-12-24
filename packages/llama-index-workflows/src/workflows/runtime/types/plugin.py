@@ -102,6 +102,18 @@ class InternalRunAdapter(ABC):
     The run_id is always available and required at construction time.
     """
 
+    supports_early_pulls: bool = False
+    """Whether the control loop may start the next pull ahead of an idle
+    check, so a tick already queued behind a harvested pull is journaled
+    before idle is published.
+
+    Only adapters whose pull start/selection carries no durable replay
+    state may opt in. Durable adapters (e.g. DBOS) must leave this off
+    until replay in both directions is verified to preserve the recorded
+    tick order with early pulls enabled; completed pulls are still always
+    selected through ``wait_for_next_task`` either way.
+    """
+
     @property
     @abstractmethod
     def run_id(self) -> str:

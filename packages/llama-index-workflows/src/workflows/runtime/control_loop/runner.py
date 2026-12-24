@@ -492,7 +492,7 @@ class _ControlLoopRunner:
                         if self.tick_buffer:
                             self.tick_buffer.append(tick)
                             continue
-                        if pull_task is None:
+                        if pull_task is None and self.adapter.supports_early_pulls:
                             # No pull is in flight, so an external tick
                             # already queued in the adapter is invisible
                             # here: harvesting the previous pull (e.g. a
@@ -510,7 +510,13 @@ class _ControlLoopRunner:
                             # This starts the same pull, with the same
                             # sequence, that the next cycle would start
                             # anyway; it only moves it ahead of the idle
-                            # tick.
+                            # tick. Early pulls are limited to adapters
+                            # that opt in (the in-memory adapter): for
+                            # durable adapters the pull start/selection
+                            # order is replay-visible, so they keep the
+                            # previous idle behavior until both replay
+                            # directions are verified to preserve the
+                            # recorded tick order.
                             self.tick_buffer.append(tick)
                             deferred_idle_check = True
                             break

@@ -276,3 +276,63 @@ async def test_completed_pull_is_selected_through_adapter(
     ]
     assert completed_pulls
     assert all(task in selected for task in completed_pulls)
+
+
+async def test_early_pulls_limited_to_opted_in_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Early pulls (starting the next pull ahead of an idle check) are
+    # limited to adapters that opt in -- the in-memory adapter. Durable
+    # adapters keep the previous idle behavior until replay in both
+    # directions is verified to preserve the recorded tick order, while
+    # completed pulls are still selected through wait_for_next_task.
+    from workflows.plugins.basic import InternalAsyncioAdapter
+    from workflows.runtime.runtime_decorators import (
+        BaseInternalRunAdapterDecorator,
+    )
+    from workflows.runtime.types.named_task import NamedTask, PendingPull, PendingStart
+    from workflows.runtime.types.plugin import InternalRunAdapter, WaitForNextTaskResult
+
+    assert InternalAsyncioAdapter.supports_early_pulls is True
+    assert InternalRunAdapter.supports_early_pulls is False
+
+    class _Decorator(BaseInternalRunAdapterDecorator):
+        pass
+
+    queues_adapter = InternalAsyncioAdapter.__new__(InternalAsyncioAdapter)
+    assert _Decorator(queues_adapter).supports_early_pulls is True
+
+    original = InternalAsyncioAdapter.wait_for_next_task
+
+    async def run_scenario(early_pulls: bool) -> list[tuple[float | None, bool]]:
+        calls: list[tuple[float | None, bool]] = []
+
+        async def tracking_wait(
+            self: InternalAsyncioAdapter,
+            running: list[NamedTask],
+            pending: list[PendingStart],
+            timeout: float | None = None,
+        ) -> WaitForNextTaskResult:
+            calls.append((timeout, any(isinstance(p, PendingPull) for p in pending)))
+            return await original(self, running, pending, timeout)
+
+        monkeypatch.setattr(InternalAsyncioAdapter, "wait_for_next_task", tracking_wait)
+        monkeypatch.setattr(InternalAsyncioAdapter, "supports_early_pulls", early_pulls)
+        workflow = ThreeWaiters(timeout=None)
+        handler = workflow.run()
+        await _until_idle(handler.stream_events(expose_internal=True))
+        handler.ctx.send_event(Reply(waiter="a"))
+        await _until_idle(handler.stream_events(expose_internal=True))
+        handler.ctx.send_event(Reply(waiter="a"))  # duplicate for completed waiter
+        handler.ctx.send_event(Reply(waiter="b"))
+        await _until_idle(handler.stream_events(expose_internal=True))
+        handler.ctx.send_event(Reply(waiter="c"))
+        result = await asyncio.wait_for(handler, timeout=10)
+        assert result == ["ADone", "BDone", "RightDone"]
+        return calls
+
+    # A zero-timeout wait that starts a pull is the early-pull probe.
+    opted_in = await run_scenario(True)
+    assert any(timeout == 0 and starts_pull for timeout, starts_pull in opted_in)
+    opted_out = await run_scenario(False)
+    assert not any(timeout == 0 and starts_pull for timeout, starts_pull in opted_out)

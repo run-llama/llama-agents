@@ -125,6 +125,10 @@ class BaseInternalRunAdapterDecorator(InternalRunAdapter):
     def run_id(self) -> str:
         return self._decorated.run_id
 
+    @property
+    def supports_early_pulls(self) -> bool:  # type: ignore[override]
+        return self._decorated.supports_early_pulls
+
     async def write_to_event_stream(self, event: Event) -> None:
         await self._decorated.write_to_event_stream(event)
 
