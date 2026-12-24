@@ -536,14 +536,24 @@ class _ControlLoopRunner:
                         # pull, so harvesting it directly would reduce the
                         # tick while the cursor still points at that pull
                         # and desync replay.
-                        if pull_task is not None and not pull_task.done():
-                            # Give a pull whose tick is already queued a
-                            # turn to fetch it before declaring idle.
-                            await asyncio.sleep(0)
-                        if pull_task is not None and pull_task.done():
-                            self.tick_buffer.append(tick)
-                            deferred_idle_check = True
-                            break
+                        #
+                        # Like the early pull above, this in-flight check
+                        # is limited to adapters that opt in. For other
+                        # adapters it changes the idle/tick order versus
+                        # the previous behavior (a queued external tick
+                        # can reduce before idle is published, depending
+                        # on receive timing), which is replay-visible;
+                        # they keep the previous idle-first order until
+                        # both replay directions are verified.
+                        if self.adapter.supports_early_pulls:
+                            if pull_task is not None and not pull_task.done():
+                                # Give a pull whose tick is already queued
+                                # a turn to fetch it before declaring idle.
+                                await asyncio.sleep(0)
+                            if pull_task is not None and pull_task.done():
+                                self.tick_buffer.append(tick)
+                                deferred_idle_check = True
+                                break
                         self._idle_check_pending = False
                     result = await self._process_tick(tick)
                     if result is not None:
