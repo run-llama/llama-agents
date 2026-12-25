@@ -73,6 +73,7 @@ if TYPE_CHECKING:
 from workflows.runtime.control_loop.reduce import (
     _decide_retry_delay,
     _reduce_tick,
+    _walk_brokers,
 )
 
 logger = logging.getLogger("workflows.runtime.control_loop")
@@ -408,6 +409,46 @@ class _ControlLoopRunner:
         else:
             raise ValueError(f"Unknown command type: {type(command)}")
 
+    def _warn_on_stop(
+        self, pull_task: asyncio.Task[WorkflowTick | None] | None
+    ) -> None:
+        """The adapter selects one task, even when several finish together."""
+        # Unselected workers still have their input in the broker until reduction.
+        if self._task_keys:
+            inputs = {
+                (step_id, path, w.worker_id): type(w.event).__name__
+                for path, broker in _walk_brokers(self.state)
+                for step_id, pool in broker.workers.items()
+                for w in pool.in_progress
+            }
+            for task, key in self._task_keys.items():
+                if task.cancelled():
+                    continue
+                step_id, _, worker_id = key
+                action = (
+                    "Discarding completed result" if task.done() else "Cancelling work"
+                )
+                logger.warning(
+                    "StopEvent: %s for step %r (worker %d, input %s).",
+                    action,
+                    str(step_id),
+                    worker_id,
+                    inputs.get(key, "<unknown>"),
+                )
+
+        if (
+            pull_task is not None
+            and pull_task.done()
+            and not pull_task.cancelled()
+            and pull_task.exception() is None
+        ):
+            tick = pull_task.result()
+            if isinstance(tick, TickAddEvent):
+                logger.warning(
+                    "StopEvent: Discarding %s received before dispatch.",
+                    type(tick.event).__name__,
+                )
+
     async def cleanup_tasks(self) -> None:
         """Cancel and cleanup all running worker tasks and pending coroutines."""
         # Close pending coroutines that were never started
@@ -481,7 +522,7 @@ class _ControlLoopRunner:
                 self.schedule_tick(timeout_tick, at_time=start + remaining)
 
         # Initialize pull task (single-iteration)
-        pull_task: asyncio.Task[list[WorkflowTick]] | None = None
+        pull_task: asyncio.Task[WorkflowTick | None] | None = None
 
         # Main event loop
         try:
@@ -547,6 +588,8 @@ class _ControlLoopRunner:
                 if pull_task is not None:
                     running.append(PullTask(pull_sequence, pull_task))
 
+                # The adapter may advance past its last replay entry during the wait.
+                replaying = self.adapter.is_replaying()
                 result = await self.adapter.wait_for_next_task(
                     running, pending, timeout
                 )
@@ -613,6 +656,8 @@ class _ControlLoopRunner:
                             if isinstance(res, StepWorkerResult) and isinstance(
                                 res.result, StopEvent
                             ):
+                                if not replaying:
+                                    self._warn_on_stop(pull_task)
                                 await self.cleanup_tasks()
                                 break
                         self.tick_buffer.append(tick_result)

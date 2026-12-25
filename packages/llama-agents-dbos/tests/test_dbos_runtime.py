@@ -35,6 +35,7 @@ from workflows.runtime.types.internal_state import BrokerState
 from workflows.runtime.types.named_task import WorkerTask
 from workflows.runtime.types.plugin import RegisteredWorkflow
 from workflows.runtime.types.step_id import StepId
+from workflows.runtime.types.ticks import TickSessionStart
 from workflows.testing import WorkflowTestRunner
 from workflows.workflow import Workflow
 
@@ -394,6 +395,28 @@ async def test_run_workflow_seeds_state_store_from_durable_handle() -> None:
     assert start_args is not None
     assert start_args.args[0] is workflow_run_fn
     assert start_observations == {"run_id": "run-1", "state_seeded": True}
+
+
+@pytest.mark.asyncio
+async def test_session_start_exposes_replay_before_first_wait(
+    journal_db_path: str, sqlite_engine: Engine
+) -> None:
+    run_id = "single-entry-replay"
+    journal = TaskJournal(run_id, SqliteJournalCrud(db_path=journal_db_path))
+    await journal.load()
+    await journal.record("step_a:0")
+
+    adapter = InternalDBOSAdapter(
+        run_id=run_id, engine=sqlite_engine, db_path=journal_db_path
+    )
+    await adapter.on_tick(TickSessionStart(stamped_at=0.0))
+    assert adapter.is_replaying()
+    task = asyncio.create_task(asyncio.sleep(0))
+    result = await adapter.wait_for_next_task(
+        [WorkerTask(StepId.root("step_a"), 0, task)], []
+    )
+    assert result.completed is task
+    assert not adapter.is_replaying()
 
 
 @pytest.mark.asyncio

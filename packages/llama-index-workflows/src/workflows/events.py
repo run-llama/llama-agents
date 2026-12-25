@@ -329,6 +329,12 @@ class StopEvent(Event):
     custom stop event subclass is used, the workflow result is that event
     instance itself.
 
+    The first `StopEvent` processed by the runtime ends the entire run.
+    The runtime cancels other workers and discards any results it has not
+    processed, even when several workers finish together. If you need every
+    result, return intermediate events and collect them in a separate step
+    before returning a `StopEvent`.
+
     Examples:
         ```python
         # default stop event: result holds the value

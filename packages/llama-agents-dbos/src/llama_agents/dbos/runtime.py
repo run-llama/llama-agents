@@ -1246,6 +1246,19 @@ class InternalDBOSAdapter(InternalRunAdapter):
     ) -> StateStore[Any] | None:
         return self._get_or_create_state_store(namespace)
 
+    async def on_tick(self, tick: WorkflowTick) -> None:
+        # TickSessionStart is unavailable in workflows < 2.25.
+        if tick.type == "session_start":
+            # Expose replay state before the first wait, even for a single entry.
+            await self._load_journal()
+
+    async def _load_journal(self) -> TaskJournal:
+        if self._pool_provider is not None and self._resolved_pool is None:
+            await self._resolve_pool()
+        journal = self._get_or_create_journal()
+        await journal.load()
+        return journal
+
     def is_replaying(self) -> bool:
         if (
             self._journal is None
@@ -1323,14 +1336,9 @@ class InternalDBOSAdapter(InternalRunAdapter):
         Returns:
             WaitForNextTaskResult with completed task and newly started NamedTasks.
         """
-        # Resolve pool before journal creation (needed for postgres)
-        if self._pool_provider is not None and self._resolved_pool is None:
-            await self._resolve_pool()
-
         # Load journal before starting pending coroutines so the orphan purge
         # runs before new fids are consumed.
-        journal = self._get_or_create_journal()
-        await journal.load()
+        journal = await self._load_journal()
         expected_key = journal.next_expected_key()
 
         if expected_key is None and not self._orphan_purge_done:
