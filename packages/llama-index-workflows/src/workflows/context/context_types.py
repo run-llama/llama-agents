@@ -147,6 +147,8 @@ class SerializedWaiter(BaseModel):
     waiting_for_event: str
     # Requirements dict for matching the waited-for event
     has_requirements: bool = Field(default=False)
+    # Requirements that survive a JSON round trip without changing their values.
+    requirements: dict[str, Any] = Field(default_factory=dict)
     # Resolved event if available (serialized), None otherwise
     resolved_event: str | None = None
     # Originating work record: collection stream scope of the suspended work

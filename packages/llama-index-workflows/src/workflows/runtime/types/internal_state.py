@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, TypeVar
 
@@ -298,6 +299,16 @@ def _internal_step_config(step_config: StepConfig) -> InternalStepConfig:
     )
 
 
+def _json_safe_requirements(requirements: dict[str, Any]) -> dict[str, Any]:
+    """Return requirements unchanged when a JSON round trip preserves them."""
+    try:
+        if json.loads(json.dumps(requirements)) == requirements:
+            return requirements
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
 def _rehydrate_broker(
     state: BrokerState, path: tuple[str, ...], commands: list[WorkflowTick]
 ) -> None:
@@ -405,6 +416,7 @@ def _broker_to_serialized(
                 waiting_for_event=f"{waiter.waiting_for_event.__module__}.{waiter.waiting_for_event.__name__}",
                 has_requirements=bool(len(waiter.requirements))
                 or waiter.has_requirements,
+                requirements=_json_safe_requirements(waiter.requirements),
                 resolved_event=serializer.serialize(waiter.resolved_event)
                 if waiter.resolved_event
                 else None,
@@ -567,7 +579,7 @@ def _load_broker_from_serialized(
                     waiting_for_event=_import_event_type(
                         waiter_data.waiting_for_event, serializer
                     ),
-                    requirements={},
+                    requirements=dict(waiter_data.requirements),
                     has_requirements=waiter_data.has_requirements,
                     resolved_event=serializer.deserialize(waiter_data.resolved_event)
                     if waiter_data.resolved_event
