@@ -58,6 +58,18 @@ from ..conftest import (  # type: ignore[import]
 )
 
 
+class SnapshotAsk(Event):
+    to: str
+
+
+class SnapshotDone(Event):
+    pass
+
+
+class SnapshotInputRequiredEvent(InputRequiredEvent):
+    request_id: str
+
+
 @pytest.fixture()
 def internal_ctx(workflow: Workflow) -> Context:
     """Create a context directly in internal face for testing store operations."""
@@ -852,6 +864,69 @@ async def test_requirements_waiter_survives_snapshot_resume() -> None:
     resumed.ctx.send_event(HumanResponseEvent(response="go"))  # type: ignore
     result = await resumed
     assert result == "go"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_resume_does_not_match_unknown_waiter_requirements() -> None:
+    class PaymentWorkflow(Workflow):
+        def __init__(self, paid: list[str]) -> None:
+            super().__init__(timeout=5.0)
+            self.paid = paid
+
+        @step
+        async def fan_out(self, ctx: Context, ev: StartEvent) -> SnapshotAsk | None:
+            for to in ("alice", "mallory"):
+                ctx.send_event(SnapshotAsk(to=to))
+
+        @step(num_workers=4)
+        async def pay(self, ctx: Context, ev: SnapshotAsk) -> SnapshotDone:
+            await asyncio.sleep(0.1)
+            answer = await ctx.wait_for_event(
+                HumanResponseEvent,
+                waiter_event=SnapshotInputRequiredEvent(request_id=ev.to),
+                waiter_id=f"pay-{ev.to}",
+                requirements={"request_id": ev.to},
+            )
+            if answer.response == "yes":
+                self.paid.append(ev.to)
+            return SnapshotDone()
+
+        @step
+        async def finish(self, ctx: Context, ev: SnapshotDone) -> StopEvent | None:
+            if ctx.collect_events(ev, [SnapshotDone] * 2):
+                return StopEvent(result="done")
+
+    paid: list[str] = []
+    workflow = PaymentWorkflow(paid)
+    handler = workflow.run()
+    requested: set[str] = set()
+    async for event in handler.stream_events():
+        if isinstance(event, SnapshotInputRequiredEvent):
+            requested.add(event.request_id)
+            if len(requested) == 2:
+                break
+
+    await asyncio.sleep(0.3)
+    snapshot = handler.ctx.to_dict()
+    serialized_waiters = [
+        waiter
+        for worker in snapshot["workers"].values()
+        for waiter in worker["collected_waiters"]
+    ]
+    assert {waiter["requirements"]["request_id"] for waiter in serialized_waiters} == {
+        "alice",
+        "mallory",
+    }
+    await handler.cancel_run()
+
+    resumed_workflow = PaymentWorkflow(paid)
+    resumed = resumed_workflow.run(ctx=Context.from_dict(resumed_workflow, snapshot))
+    resumed.ctx.send_event(
+        HumanResponseEvent(response="yes", request_id="alice")  # type: ignore
+    )
+    await asyncio.sleep(0.3)
+    assert paid == ["alice"]
+    await resumed.cancel_run()
 
 
 @pytest.mark.asyncio

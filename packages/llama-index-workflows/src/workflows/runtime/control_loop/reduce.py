@@ -1521,6 +1521,11 @@ def _resolve_waiters(
                 wait_condition.waiting_for_event,
                 allow_subclasses=step_config.accept_event_subclasses,
             )
+            # An empty requirements dict can mean either "no requirements" or
+            # requirements that could not be restored from the snapshot. Do
+            # not resolve the latter until the step registers them again.
+            if wait_condition.has_requirements and not wait_condition.requirements:
+                continue
             is_match = is_match and all(
                 getattr(tick.event, k, None) == v
                 for k, v in wait_condition.requirements.items()
