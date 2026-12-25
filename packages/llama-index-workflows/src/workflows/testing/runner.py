@@ -56,13 +56,30 @@ class WorkflowTestRunner:
             WorkflowTestResult
 
         Example:
-            ```
-            wf = GreetingWorkflow()
-            runner = WorkflowTestRunner(wf)
-            test_result = runner.run(start_even=StartEvent(message="hello"), expose_internal = True, exclude_events = [StepStateChanged])
-            assert test_result.collected == 22
-            assert test_result.event_types.get(StepStateChanged, 0) == 8
-            assert str(test_result.result) == "hello Adam!"
+            ```python
+            import pytest
+
+            from workflows import Workflow, step
+            from workflows.events import StartEvent, StepStateChanged, StopEvent
+            from workflows.testing import WorkflowTestRunner
+
+            class GreetingWorkflow(Workflow):
+                @step
+                async def greet(self, ev: StartEvent) -> StopEvent:
+                    return StopEvent(result=f"Hello, {ev.name}!")
+
+            @pytest.mark.asyncio
+            async def test_greeting() -> None:
+                runner = WorkflowTestRunner(GreetingWorkflow())
+                test_result = await runner.run(
+                    start_event=StartEvent(name="Adam"),
+                    expose_internal=True,
+                    exclude_events=[StepStateChanged],
+                )
+                assert test_result.result == "Hello, Adam!"
+                assert test_result.event_types.get(StopEvent, 0) == 1
+                assert StepStateChanged not in test_result.event_types
+                assert len(test_result.collected) == sum(test_result.event_types.values())
             ```
         """
         handler = self._workflow.run(start_event=start_event, ctx=ctx)
