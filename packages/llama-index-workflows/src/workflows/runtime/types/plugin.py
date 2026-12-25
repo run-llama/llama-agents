@@ -336,6 +336,15 @@ class ExternalRunAdapter(ABC):
         """
         ...
 
+    def get_stop_event(self) -> StopEvent | None:
+        """
+        Return the terminal StopEvent published to the event stream, if any.
+
+        Used to recover terminal events such as WorkflowTimedOutEvent or
+        WorkflowFailedEvent when get_result() raises. Default returns None.
+        """
+        return None
+
     async def cancel(self) -> None:
         """
         Cancel the workflow run if it is still running.

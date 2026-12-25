@@ -77,6 +77,8 @@ class WorkflowHandler(Awaitable[RunResultT]):
         if exc is None:
             return
         self._result_exception = exc
+        if self._result is None:
+            self._result = self._external_adapter.get_stop_event()
         if isinstance(exc, WorkflowCancelledByUser) and self._result is None:
             # Preserve cancellation in handler state without changing await semantics.
             self._result = WorkflowCancelledEvent()

@@ -94,6 +94,7 @@ class AsyncioAdapterQueues:
         self.state_store = state_store
         # run_workflow sets the serializer used for journal records.
         self.serializer: BaseSerializer | None = None
+        self.last_stop_event: StopEvent | None = None
 
     # created lazily via cached_property for Python 3.14+ compatibility (they require a running event loop)
     @functools.cached_property
@@ -137,6 +138,8 @@ class InternalAsyncioAdapter(InternalRunAdapter, SnapshottableAdapter):
         return self._queues.init_state
 
     async def write_to_event_stream(self, event: Event) -> None:
+        if isinstance(event, StopEvent):
+            self._queues.last_stop_event = event
         self._queues.publish_queue.put_nowait(event)
 
     async def get_now(self) -> float:
@@ -226,6 +229,9 @@ class ExternalAsyncioAdapter(
 
     async def get_result(self) -> StopEvent:
         return await self._queues.complete
+
+    def get_stop_event(self) -> StopEvent | None:
+        return self._queues.last_stop_event
 
     def get_result_or_none(self) -> StopEvent | None:
         if not self._queues.complete.done():
