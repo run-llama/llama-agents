@@ -20,6 +20,10 @@ from ..settings import settings
 
 logger = logging.getLogger(__name__)
 
+# Each read holds a thread of asyncio's default pool, which the readiness check needs
+# too. That pool has at least 5 threads, so 4 leaves one free on any machine.
+_SECRET_READ_CONCURRENCY = 4
+
 
 def _paired_secret_name(deployment_name: str) -> str:
     return f"{deployment_name}-secrets"
@@ -56,17 +60,23 @@ class BackupService:
                 cleaned_crds.append(cleaned)
 
             # Fetch secrets concurrently
-            secret_results = await asyncio.gather(
-                *(k8s_client.get_secret_data(_paired_secret_name(n)) for n in names)
-            )
+            semaphore = asyncio.Semaphore(_SECRET_READ_CONCURRENCY)
+
+            async def _read_secret(name: str) -> dict[str, str] | None:
+                async with semaphore:
+                    return await k8s_client.get_secret_data(_paired_secret_name(name))
+
+            secret_results = await asyncio.gather(*(_read_secret(n) for n in names))
             secrets: dict[str, dict[str, str]] = {}
             for name, secret_data in zip(names, secret_results):
                 if secret_data is not None:
                     secrets[name] = secret_data
 
-            # Create archive
+            # Create the archive in a thread: with many deployments the encryption takes
+            # minutes, and on the event loop it would make the liveness probe fail.
             namespace = k8s_client.get_namespace()
-            archive_data = create_backup_archive(
+            archive_data = await asyncio.to_thread(
+                create_backup_archive,
                 deployments=cleaned_crds,
                 secrets=secrets,
                 namespace=namespace,
@@ -145,8 +155,10 @@ class BackupService:
         try:
             # Download archive
             archive_data = await self._storage.download(request.backup_id)
-            contents = read_backup_archive(
-                archive_data, settings.backup_encryption_password
+            contents = await asyncio.to_thread(
+                read_backup_archive,
+                archive_data,
+                settings.backup_encryption_password,
             )
 
             # Safety check: refuse include_deletions with empty backup

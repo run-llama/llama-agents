@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
+from collections.abc import Coroutine
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from llama_agents.control_plane.backup.archive import create_backup_archive
+from llama_agents.control_plane.backup.archive import (
+    BackupContents,
+    create_backup_archive,
+    read_backup_archive,
+)
 from llama_agents.control_plane.backup.storage import BackupInfo
-from llama_agents.control_plane.manage_api.backup_service import BackupService
-from llama_agents.core.schema.backups import RestoreRequest
+from llama_agents.control_plane.manage_api.backup_service import (
+    _SECRET_READ_CONCURRENCY,
+    BackupService,
+)
+from llama_agents.core.schema.backups import BackupResponse, RestoreRequest
 
 from .conftest import make_deployment, make_raw_crd
 
 K8S = "llama_agents.control_plane.manage_api.backup_service.k8s_client"
 SETTINGS = "llama_agents.control_plane.manage_api.backup_service.settings"
+READ_ARCHIVE = (
+    "llama_agents.control_plane.manage_api.backup_service.read_backup_archive"
+)
+ITERATIONS = "llama_agents.control_plane.backup.encryption.PBKDF2_ITERATIONS"
 
 
 @pytest.fixture
@@ -93,6 +109,85 @@ async def test_create_backup_failure(
 
     assert resp.status == "failed"
     assert resp.error is not None and "k8s down" in resp.error
+
+
+async def _run_and_time_longest_step(
+    work: Coroutine[Any, Any, BackupResponse],
+) -> tuple[BackupResponse, float]:
+    """Await *work* and return the longest time it held the event loop, in seconds.
+
+    Counts CPU time of the loop's own thread, so a busy test machine does not add to it.
+    """
+    task = asyncio.create_task(work)
+    longest = 0.0
+    last = time.thread_time()
+    while not task.done():
+        await asyncio.sleep(0.001)
+        now = time.thread_time()
+        longest = max(longest, now - last)
+        last = now
+    return await task, longest
+
+
+@pytest.mark.asyncio
+async def test_create_backup_keeps_event_loop_responsive(
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def get_secret_data(secret_name: str) -> dict[str, str]:
+        return {"API_KEY": secret_name}
+
+    # One key per deployment at the real iteration count would take minutes.
+    monkeypatch.setattr(ITERATIONS, 1_000)
+    mock_settings.backup_encryption_password = "pw"
+    mock_k8s.get_secret_data = get_secret_data
+    mock_k8s.get_all_deployment_crds = AsyncMock(
+        return_value=[make_raw_crd(f"app{i}") for i in range(1_500)]
+    )
+
+    with patch(K8S, mock_k8s), patch(SETTINGS, mock_settings):
+        resp, longest_step = await _run_and_time_longest_step(
+            backup_service.create_backup()
+        )
+
+    assert resp.status == "completed"
+    assert resp.deployment_count == 1_500
+    assert longest_step < 0.05
+
+
+@pytest.mark.asyncio
+async def test_create_backup_limits_parallel_secret_reads(
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+) -> None:
+    names = [f"app{i}" for i in range(50)]
+    mock_k8s.get_all_deployment_crds = AsyncMock(
+        return_value=[make_raw_crd(name) for name in names]
+    )
+    running = 0
+    most_running = 0
+    read: list[str] = []
+
+    async def get_secret_data(secret_name: str) -> dict[str, str]:
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        await asyncio.sleep(0)
+        running -= 1
+        read.append(secret_name)
+        return {"API_KEY": secret_name}
+
+    mock_k8s.get_secret_data = get_secret_data
+
+    with patch(K8S, mock_k8s), patch(SETTINGS, mock_settings):
+        resp = await backup_service.create_backup()
+
+    assert resp.status == "completed"
+    assert sorted(read) == sorted(f"{name}-secrets" for name in names)
+    assert most_running == _SECRET_READ_CONCURRENCY
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +449,32 @@ async def test_restore_with_secrets(
     assert resp.status == "completed"
     mock_k8s.apply_secret.assert_awaited_once()
     mock_k8s.apply_deployment_crd.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restore_reads_archive_off_the_event_loop(
+    mock_storage: AsyncMock,
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+) -> None:
+    mock_storage.download.return_value = _make_archive_bytes([make_deployment("app1")])
+    reader_threads: list[threading.Thread] = []
+
+    def read(data: bytes, encryption_password: str | None) -> BackupContents:
+        reader_threads.append(threading.current_thread())
+        return read_backup_archive(data, encryption_password)
+
+    with (
+        patch(K8S, mock_k8s),
+        patch(SETTINGS, mock_settings),
+        patch(READ_ARCHIVE, read),
+    ):
+        resp = await backup_service.restore_backup(RestoreRequest(backup_id="b1"))
+
+    assert resp.status == "completed"
+    assert len(reader_threads) == 1
+    assert reader_threads[0] is not threading.current_thread()
 
 
 @pytest.mark.asyncio
