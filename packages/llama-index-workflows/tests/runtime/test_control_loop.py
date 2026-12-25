@@ -12,6 +12,7 @@ The control loop is the core event processing engine that:
 """
 
 import asyncio
+import logging
 import time
 import uuid
 from typing import Coroutine
@@ -44,7 +45,7 @@ from workflows.retry_policy import (
 )
 from workflows.runtime.control_loop.runner import _ControlLoopRunner, control_loop
 from workflows.runtime.types.internal_state import BrokerState
-from workflows.runtime.types.named_task import NamedTask, PendingStart
+from workflows.runtime.types.named_task import NamedTask, PendingStart, WorkerTask
 from workflows.runtime.types.plugin import (
     RunContext,
     WaitForNextTaskResult,
@@ -265,7 +266,9 @@ async def test_scheduled_timeout_is_not_starved_by_completed_workers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_loop_happy_path(test_plugin: MockRunAdapter) -> None:
+async def test_control_loop_happy_path(
+    test_plugin: MockRunAdapter, caplog: pytest.LogCaptureFixture
+) -> None:
     """
     Test the happy path through the control loop.
 
@@ -286,6 +289,7 @@ async def test_control_loop_happy_path(test_plugin: MockRunAdapter) -> None:
     # Verify the workflow completed with expected result
     assert isinstance(result, StopEvent)
     assert result.result == "processed_42"
+    assert not _stop_warnings(caplog)
 
 
 @pytest.mark.asyncio
@@ -808,6 +812,116 @@ async def test_control_loop_per_step_routing(test_plugin: MockRunAdapter) -> Non
     result = await asyncio.wait_for(task, timeout=2.0)
     assert isinstance(result, StopEvent)
     assert result.result == "second"
+
+
+def _stop_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        message
+        for name, level, message in caplog.record_tuples
+        if name == "workflows.runtime.control_loop"
+        and level == logging.WARNING
+        and "StopEvent" in message
+    ]
+
+
+@pytest.mark.parametrize("external", [False, True], ids=["fan-out", "external"])
+async def test_stop_event_warns_when_cancelling_sibling(
+    external: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    second_started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class FanOutWorkflow(Workflow):
+        @step
+        async def start(self, ctx: Context, ev: StartEvent) -> IntermediateEvent:
+            if not external:
+                ctx.send_event(IntermediateEvent(value=2))
+            return IntermediateEvent(value=1)
+
+        @step(num_workers=2)
+        async def finish(self, ctx: Context, ev: IntermediateEvent) -> StopEvent:
+            if ev.value == 1:
+                if external:
+                    ctx.write_event_to_stream(ev)
+                await second_started.wait()
+                return StopEvent(result="first")
+            second_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            raise AssertionError("Expected cancellation")
+
+    handler = FanOutWorkflow(timeout=5).run()
+    stops = []
+    async for event in handler.stream_events():
+        if isinstance(event, IntermediateEvent):
+            handler.ctx.send_event(IntermediateEvent(value=2))
+        elif isinstance(event, StopEvent):
+            stops.append(event.result)
+
+    assert await handler == "first"
+    assert stops == ["first"]
+    assert cancelled.is_set()
+    (warning,) = _stop_warnings(caplog)
+    assert "Cancelling" in warning
+    assert "finish" in warning
+    assert "IntermediateEvent" in warning
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
+async def test_stop_event_warns_about_unconsumed_results_and_pulled_event(
+    replay: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class SimultaneousAdapter(MockRunAdapter):
+        replaying = replay
+
+        def is_replaying(self) -> bool:
+            return self.replaying
+
+        async def wait_for_next_task(
+            self,
+            running: list[NamedTask],
+            pending: list[PendingStart],
+            timeout: float | None = None,
+        ) -> WaitForNextTaskResult:
+            # Both workers and the mailbox read finish before the loop selects one.
+            started = [p.start(asyncio.create_task(p.coro)) for p in pending]
+            await asyncio.gather(*(t.task for t in started))
+            winner = next(
+                t
+                for t in started
+                if isinstance(t, WorkerTask) and t.step_id.name == "first"
+            )
+            # DBOS advances past the last journal entry before returning it.
+            self.replaying = False
+            return WaitForNextTaskResult(winner.task, started)
+
+    class RaceWorkflow(Workflow):
+        @step
+        async def first(self, ev: StartEvent) -> StopEvent:
+            return StopEvent(result="first")
+
+        @step
+        async def second(self, ev: StartEvent | SomeEvent) -> StopEvent:
+            return StopEvent(result="second")
+
+    adapter = SimultaneousAdapter(run_id="test")
+    await adapter.send_event(TickAddEvent(event=SomeEvent()))
+    result = await run_control_loop(RaceWorkflow(), StartEvent(), adapter)
+
+    assert result.result == "first"
+    warnings = _stop_warnings(caplog)
+    if replay:
+        assert not warnings
+        return
+    assert len(warnings) == 2
+    assert any(
+        "completed" in m and "second" in m and "StartEvent" in m for m in warnings
+    )
+    assert any("SomeEvent" in m for m in warnings)
 
 
 @pytest.mark.asyncio
