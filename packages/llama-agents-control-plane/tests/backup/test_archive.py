@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import io
 import tarfile
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+import yaml
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from llama_agents.control_plane.backup import encryption
 from llama_agents.control_plane.backup.archive import (
     clean_crd_metadata,
     clean_secret_metadata,
@@ -15,6 +23,8 @@ from llama_agents.control_plane.backup.archive import (
 )
 
 from .conftest import make_deployment
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 # ---------------------------------------------------------------------------
 # Archive round-trip
@@ -57,6 +67,79 @@ def test_encrypted_archive_round_trip() -> None:
     contents = read_backup_archive(archive, encryption_password="my-password")
     assert contents.manifest.encrypted is True
     assert contents.entries[0].secret == {"TOKEN": "abc"}
+
+
+def test_archive_with_a_salt_per_secret_still_restores() -> None:
+    """The fixture was written by control plane 0.13.2, which derived a key per secret."""
+    archive = (FIXTURES / "archive_with_a_salt_per_secret.tar.gz").read_bytes()
+    contents = read_backup_archive(archive, encryption_password="test-password")
+    assert [(e.name, e.secret, e.generation) for e in contents.entries] == [
+        ("app1", {"API_KEY": "made-up-1"}, 3),
+        ("app2", {"API_KEY": "made-up-2"}, 7),
+    ]
+
+
+def _decrypt_like_0_13_2(data: bytes, password: str) -> bytes:
+    """Frozen copy of control plane 0.13.2's ``decrypt``. Do not update it."""
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(), length=32, salt=data[:16], iterations=600_000
+    )
+    key = kdf.derive(password.encode("utf-8"))
+    return AESGCM(key).decrypt(data[16:28], data[28:], None)
+
+
+def test_older_control_plane_can_restore_a_new_archive() -> None:
+    """After a rollback, 0.13.2 has to read what this version wrote."""
+    secrets: dict[str, dict[str, str]] = {
+        "app1": {"API_KEY": "made-up-1"},
+        "app2": {"API_KEY": "made-up-2"},
+    }
+    archive = create_backup_archive(
+        deployments=[make_deployment(name) for name in secrets],
+        secrets=secrets,
+        namespace="ns",
+        timestamp="2025-01-01T00:00:00Z",
+        encryption_password="pw",
+    )
+    restored = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        for name in secrets:
+            file = tar.extractfile(f"{name}.secret.enc")
+            assert file is not None
+            restored[name] = yaml.safe_load(_decrypt_like_0_13_2(file.read(), "pw"))
+    assert restored == secrets
+    # 0.13.2 refuses every other version.
+    assert read_backup_archive(archive, "pw").manifest.version == 1
+
+
+def test_large_archive_derives_one_key_to_write_and_one_to_read() -> None:
+    secrets = {f"app{i}": {"API_KEY": f"made-up-{i}"} for i in range(1_500)}
+    with patch.object(
+        encryption, "_derive_key", wraps=encryption._derive_key
+    ) as derive_key:
+        archive = create_backup_archive(
+            deployments=[make_deployment(name) for name in secrets],
+            secrets=secrets,
+            namespace="ns",
+            timestamp="2025-01-01T00:00:00Z",
+            encryption_password="pw",
+        )
+        assert derive_key.call_count == 1
+        contents = read_backup_archive(archive, encryption_password="pw")
+        assert derive_key.call_count == 2
+    assert {entry.name: entry.secret for entry in contents.entries} == secrets
+
+
+def test_wrong_password_does_not_restore() -> None:
+    archive = create_backup_archive(
+        deployments=[make_deployment("secure")],
+        secrets={"secure": {"TOKEN": "abc"}},
+        namespace="ns",
+        timestamp="2025-01-01T00:00:00Z",
+        encryption_password="pw",
+    )
+    with pytest.raises(InvalidTag):
+        read_backup_archive(archive, encryption_password="other")
 
 
 def test_unencrypted_archive_round_trip() -> None:

@@ -34,7 +34,6 @@ CREATE_ARCHIVE = (
 READ_ARCHIVE = (
     "llama_agents.control_plane.manage_api.backup_service.read_backup_archive"
 )
-ITERATIONS = "llama_agents.control_plane.backup.encryption.PBKDF2_ITERATIONS"
 
 
 @pytest.fixture
@@ -138,13 +137,10 @@ async def test_create_backup_keeps_event_loop_responsive(
     backup_service: BackupService,
     mock_k8s: MagicMock,
     mock_settings: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def get_secret_data(secret_name: str) -> dict[str, str]:
         return {"API_KEY": secret_name}
 
-    # One key per deployment at the real iteration count would take minutes.
-    monkeypatch.setattr(ITERATIONS, 1_000)
     mock_settings.backup_encryption_password = "pw"
     mock_k8s.get_secret_data = get_secret_data
     mock_k8s.get_all_deployment_crds = AsyncMock(
@@ -191,9 +187,7 @@ async def test_two_backups_at_once_are_complete_and_share_the_secret_read_limit(
     backup_service: BackupService,
     mock_k8s: MagicMock,
     mock_settings: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ITERATIONS, 1_000)
     mock_settings.backup_encryption_password = "pw"
     names = [f"app{i}" for i in range(50)]
     mock_k8s.get_all_deployment_crds = AsyncMock(
@@ -521,9 +515,7 @@ async def test_restore_during_a_backup(
     backup_service: BackupService,
     mock_k8s: MagicMock,
     mock_settings: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ITERATIONS, 1_000)
     mock_settings.backup_encryption_password = "pw"
     mock_storage.download.return_value = create_backup_archive(
         deployments=[make_deployment("restored")],

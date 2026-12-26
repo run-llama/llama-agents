@@ -1,7 +1,12 @@
 """AES-256-GCM encryption/decryption with PBKDF2 key derivation.
 
 Wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM auth tag]
+
+Each value carries its own salt, so it can be decrypted on its own. The values of one
+archive share a salt, and archives written by older versions have a salt per value.
 """
+
+from __future__ import annotations
 
 import os
 
@@ -26,36 +31,51 @@ def _derive_key(password: str, salt: bytes) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
-def encrypt(plaintext: bytes, password: str) -> bytes:
-    """Encrypt plaintext with AES-256-GCM using a password.
+class ArchiveCipher:
+    """Encrypts or decrypts the secrets of one backup archive with a password.
 
-    Returns wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM tag]
+    Deriving a key is slow on purpose, so the key of each salt is derived once and kept
+    for the life of this object. Create one per archive operation and let it go afterwards:
+    that gives each archive its own salt and keeps no key in memory between backups.
+
+    A key encrypts many values, so each gets a fresh random nonce. AES-GCM allows that for
+    up to 2**32 values per key (NIST SP 800-38D).
     """
-    salt = os.urandom(SALT_LENGTH)
-    nonce = os.urandom(NONCE_LENGTH)
-    key = _derive_key(password, salt)
-    aesgcm = AESGCM(key)
-    ciphertext = aesgcm.encrypt(nonce, plaintext, None)
-    return salt + nonce + ciphertext
 
+    def __init__(self, password: str) -> None:
+        self._password = password
+        self._salt = os.urandom(SALT_LENGTH)
+        self._keys: dict[bytes, AESGCM] = {}
 
-def decrypt(data: bytes, password: str) -> bytes:
-    """Decrypt AES-256-GCM encrypted data using a password.
+    def _key(self, salt: bytes) -> AESGCM:
+        if salt not in self._keys:
+            self._keys[salt] = AESGCM(_derive_key(self._password, salt))
+        return self._keys[salt]
 
-    Expects wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM tag]
+    def encrypt(self, plaintext: bytes) -> bytes:
+        """Encrypt plaintext with AES-256-GCM.
 
-    Raises:
-        cryptography.exceptions.InvalidTag: if password is wrong or data is tampered.
-        ValueError: if data is too short to contain the header.
-    """
-    min_length = SALT_LENGTH + NONCE_LENGTH + 16  # at least the auth tag
-    if len(data) < min_length:
-        raise ValueError(
-            f"Encrypted data too short: {len(data)} bytes, minimum {min_length}"
-        )
-    salt = data[:SALT_LENGTH]
-    nonce = data[SALT_LENGTH : SALT_LENGTH + NONCE_LENGTH]
-    ciphertext = data[SALT_LENGTH + NONCE_LENGTH :]
-    key = _derive_key(password, salt)
-    aesgcm = AESGCM(key)
-    return aesgcm.decrypt(nonce, ciphertext, None)
+        Returns wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM tag]
+        """
+        nonce = os.urandom(NONCE_LENGTH)
+        ciphertext = self._key(self._salt).encrypt(nonce, plaintext, None)
+        return self._salt + nonce + ciphertext
+
+    def decrypt(self, data: bytes) -> bytes:
+        """Decrypt AES-256-GCM encrypted data.
+
+        Expects wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM tag]
+
+        Raises:
+            cryptography.exceptions.InvalidTag: if password is wrong or data is tampered.
+            ValueError: if data is too short to contain the header.
+        """
+        min_length = SALT_LENGTH + NONCE_LENGTH + 16  # at least the auth tag
+        if len(data) < min_length:
+            raise ValueError(
+                f"Encrypted data too short: {len(data)} bytes, minimum {min_length}"
+            )
+        salt = data[:SALT_LENGTH]
+        nonce = data[SALT_LENGTH : SALT_LENGTH + NONCE_LENGTH]
+        ciphertext = data[SALT_LENGTH + NONCE_LENGTH :]
+        return self._key(salt).decrypt(nonce, ciphertext, None)
