@@ -563,6 +563,11 @@ def _rebuild_child(parent: Any, segment: str) -> Any:
 
     try:
         assign_path_step(parent, segment, child)
+        if isinstance(parent, BaseModel) and type(parent).model_config.get(
+            "validate_assignment"
+        ):
+            # Pydantic may have built a new container during assignment.
+            return traverse_path_step(parent, segment)
     except Exception as exc:
         raise _CannotRebuild from exc
     return child

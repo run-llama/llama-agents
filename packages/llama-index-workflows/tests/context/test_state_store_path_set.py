@@ -31,6 +31,13 @@ class TypedRoot(BaseModel):
     b: int = 0
 
 
+class ValidatedRoot(BaseModel):
+    model_config = ConfigDict(validate_assignment=True)
+
+    profile: dict[str, str]
+    scores: list[int]
+
+
 class TypedDictLike(DictLikeModel):
     foo: int = 7
 
@@ -176,6 +183,20 @@ async def test_reader_holding_state_is_unaffected_by_set(durable: bool) -> None:
     assert snapshot["a"]["b"] == 1
     assert nested["b"] == 1
     assert await store.get("a.b") == 2
+
+
+@pytest.mark.asyncio
+async def test_nested_set_with_assignment_validation() -> None:
+    store = InMemoryStateStore(ValidatedRoot(profile={"name": "Ada"}, scores=[1]))
+    before = await store.get_state()
+
+    await store.set("profile.name", "Grace")
+    await store.set("scores.0", 2)
+
+    assert await store.get("profile.name") == "Grace"
+    assert await store.get("scores.0") == 2
+    assert before.profile == {"name": "Ada"}
+    assert before.scores == [1]
 
 
 @pytest.mark.asyncio
