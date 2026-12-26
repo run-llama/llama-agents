@@ -552,14 +552,31 @@ def _shallow_copy_container(obj: Any) -> Any:
     return copied
 
 
-def _rebuild_child(parent: Any, segment: str) -> Any:
-    """Replace one child with a shallow copy and return it."""
+def _rebuild_child(
+    parent: Any, segment: str, pending: list[tuple[BaseModel, str, Any]]
+) -> Any:
+    """Copy a child, deferring validated assignments until the child is complete."""
     try:
         child = traverse_path_step(parent, segment)
     except (KeyError, AttributeError, IndexError, TypeError):
         child = {}
     else:
         child = _shallow_copy_container(child)
+
+    if isinstance(parent, BaseModel) and type(parent).model_config.get(
+        "validate_assignment"
+    ):
+        model = type(parent)
+        field = model.model_fields.get(segment)
+        if model.model_config.get("frozen") or (field is not None and field.frozen):
+            raise _CannotRebuild
+        attr = getattr(model, segment, None)
+        if isinstance(attr, property) and attr.fset is None:
+            raise _CannotRebuild
+
+        # A validator can replace the copy or return a shared container.
+        pending.append((parent, segment, child))
+        return child
 
     try:
         assign_path_step(parent, segment, child)
@@ -578,17 +595,20 @@ def set_by_path_copy(state: MODEL_T, path: str, value: Any) -> MODEL_T:
     one is still visible immediately.
     """
     segments = _split_write_path(path)
+    pending: list[tuple[BaseModel, str, Any]] = []
     try:
         root = _shallow_copy_container(state)
         current = root
         for segment in segments[:-1]:
-            current = _rebuild_child(current, segment)
+            current = _rebuild_child(current, segment, pending)
     except _CannotRebuild:
         copied = copy_state_for_edit(state)
         set_by_path(copied, path, value)
         return copied
 
     assign_path_step(current, segments[-1], value)
+    for parent, segment, child in reversed(pending):
+        assign_path_step(parent, segment, child)
     return cast(MODEL_T, root)
 
 

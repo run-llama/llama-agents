@@ -10,7 +10,14 @@ import dataclasses
 from typing import Any, Callable
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 from workflows.context.serializers import JsonSerializer
 from workflows.context.state_store import (
     MAX_DEPTH,
@@ -29,6 +36,28 @@ from .test_state_store_facade import FakeDurableStorage
 class TypedRoot(BaseModel):
     a: int = 0
     b: int = 0
+
+
+class ValidatedRoot(BaseModel):
+    model_config = ConfigDict(validate_assignment=True)
+
+    profile: dict[str, str]
+    scores: list[int]
+
+
+class SharedProfile(BaseModel):
+    model_config = ConfigDict(validate_assignment=True)
+
+    defaults: dict[str, str]
+    profile: dict[str, str]
+
+    @field_validator("profile")
+    @classmethod
+    def reuse_defaults(
+        cls, value: dict[str, str], info: ValidationInfo
+    ) -> dict[str, str]:
+        defaults: dict[str, str] = info.data["defaults"]
+        return defaults if value == defaults else value
 
 
 class TypedDictLike(DictLikeModel):
@@ -176,6 +205,45 @@ async def test_reader_holding_state_is_unaffected_by_set(durable: bool) -> None:
     assert snapshot["a"]["b"] == 1
     assert nested["b"] == 1
     assert await store.get("a.b") == 2
+
+
+@pytest.mark.asyncio
+async def test_nested_set_with_assignment_validation() -> None:
+    store = InMemoryStateStore(ValidatedRoot(profile={"name": "Ada"}, scores=[1]))
+    before = await store.get_state()
+
+    await store.set("profile.name", "Grace")
+    await store.set("scores.0", "2")
+
+    assert await store.get("profile.name") == "Grace"
+    assert await store.get("scores.0") == 2
+    assert before.profile == {"name": "Ada"}
+    assert before.scores == [1]
+
+
+def test_nested_set_does_not_mutate_a_container_returned_by_a_validator() -> None:
+    before = SharedProfile(defaults={"name": "Ada"}, profile={"name": "Ada"})
+    assert before.profile is before.defaults
+
+    after = set_by_path_copy(before, "profile.name", "Grace")
+
+    assert after.profile == {"name": "Grace"}
+    assert after.defaults == {"name": "Ada"}
+    assert before.profile == {"name": "Ada"}
+
+
+@pytest.mark.asyncio
+async def test_invalid_nested_set_is_rejected_before_save() -> None:
+    storage = FakeDurableStorage()
+    store = StateStoreFacade(storage, ValidatedRoot, JsonSerializer())
+    await store.set_state(ValidatedRoot(profile={}, scores=[1]))
+    saves = storage.save_count
+
+    with pytest.raises(ValidationError):
+        await store.set("scores.0", "oops")
+
+    assert storage.save_count == saves
+    assert await store.get("scores.0") == 1
 
 
 @pytest.mark.asyncio
