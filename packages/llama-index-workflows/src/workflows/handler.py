@@ -226,13 +226,14 @@ class WorkflowHandler(Awaitable[RunResultT]):
             pass
 
     async def send_event(self, event: Event, step: str | None = None) -> None:
-        """Send an event into the workflow.
+        """Wait for the runtime to accept the event, propagating any delivery error.
 
         Args:
             event: The event to send into the workflow.
             step: Optional step name to target. If None, broadcasts to all.
         """
-        self.ctx.send_event(event, step)
+        tick = self._workflow._external_event_tick(event, step)
+        await self._external_adapter.send_event(tick)
 
 
 @functools.lru_cache(maxsize=1)

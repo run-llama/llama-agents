@@ -29,6 +29,8 @@ from .errors import (
 from .events import Event, StartEvent
 from .handler import WorkflowHandler
 from .resource import ResourceManager
+from .runtime.types.step_id import StepId
+from .runtime.types.ticks import TickAddEvent
 from .types import RunResultT
 from .utils import get_steps_from_class, get_steps_from_instance
 
@@ -219,6 +221,14 @@ class Workflow(metaclass=WorkflowMeta):
             raise WorkflowRuntimeError(
                 f"Step {step} does not accept event of type {type(message)}"
             )
+
+    def _external_event_tick(self, message: Event, step: str | None) -> TickAddEvent:
+        if step is not None:
+            self._validate_valid_step_message(step, message)
+        return TickAddEvent(
+            event=message,
+            step_id=StepId.root(step) if step is not None else None,
+        )
 
     @property
     def serializer(self) -> BaseSerializer | None:

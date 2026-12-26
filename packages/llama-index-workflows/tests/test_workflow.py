@@ -314,6 +314,33 @@ class HumanInTheLoopWorkflow(Workflow):
 
 
 @pytest.mark.asyncio
+async def test_handler_send_event_reports_delivery_failure_and_allows_retry() -> None:
+    handler = HumanInTheLoopWorkflow().run()
+    try:
+        async for event in handler.stream_events():
+            if isinstance(event, InputRequiredEvent):
+                break
+
+        response = HumanResponseEvent(response="42")
+        with pytest.raises(WorkflowRuntimeError, match="does not accept"):
+            await handler.send_event(response, step="step1")
+
+        with mock.patch.object(
+            handler._external_adapter,
+            "send_event",
+            side_effect=ConnectionError("mailbox unavailable"),
+        ):
+            with pytest.raises(ConnectionError, match="mailbox unavailable"):
+                await handler.send_event(response, step="step2")
+
+        await handler.send_event(response, step="step2")
+        assert await handler == "42"
+    finally:
+        if not handler.is_done():
+            await handler.cancel_run()
+
+
+@pytest.mark.asyncio
 async def test_human_in_the_loop_with_resume() -> None:
     # workflow should work with streaming
     workflow = HumanInTheLoopWorkflow()
