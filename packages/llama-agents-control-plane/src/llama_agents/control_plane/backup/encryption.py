@@ -2,8 +2,8 @@
 
 Wire format: [16-byte salt][12-byte nonce][ciphertext + 16-byte GCM auth tag]
 
-Each value carries its own salt, so it can be decrypted on its own. The values of one
-archive share a salt, and archives written by older versions have a salt per value.
+Each value starts with the salt of its key, so it can be decrypted on its own. The values
+of one archive share a salt; archives from 0.13.2 and older have one per value.
 """
 
 from __future__ import annotations
@@ -34,9 +34,9 @@ def _derive_key(password: str, salt: bytes) -> bytes:
 class ArchiveCipher:
     """Encrypts or decrypts the secrets of one backup archive with a password.
 
-    Deriving a key is slow on purpose, so the key of each salt is derived once and kept
-    for the life of this object. Create one per archive operation and let it go afterwards:
-    that gives each archive its own salt and keeps no key in memory between backups.
+    Deriving a key is slow on purpose, so each salt's key is derived once and kept in this
+    object. Create one per archive operation: each archive then gets its own salt, and no
+    key outlives it.
 
     A key encrypts many values, so each gets a fresh random nonce. AES-GCM allows that for
     up to 2**32 values per key (NIST SP 800-38D).

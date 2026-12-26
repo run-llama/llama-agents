@@ -70,8 +70,8 @@ class BackupService:
                 if secret_data is not None:
                     secrets[name] = secret_data
 
-            # Create the archive in a thread: with many deployments it takes seconds, in
-            # which the event loop could not answer any request.
+            # In a thread, because a large archive would block the event loop and its
+            # health checks.
             namespace = k8s_client.get_namespace()
             archive_data = await asyncio.to_thread(
                 create_backup_archive,

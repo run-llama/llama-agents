@@ -80,7 +80,7 @@ def test_archive_with_a_salt_per_secret_still_restores() -> None:
 
 
 def _decrypt_like_0_13_2(data: bytes, password: str) -> bytes:
-    """Frozen copy of control plane 0.13.2's ``decrypt``. Do not update it."""
+    """Decrypt as control plane 0.13.2 does. Keep it frozen: it shows what a rollback can read."""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(), length=32, salt=data[:16], iterations=600_000
     )
@@ -89,7 +89,6 @@ def _decrypt_like_0_13_2(data: bytes, password: str) -> bytes:
 
 
 def test_older_control_plane_can_restore_a_new_archive() -> None:
-    """After a rollback, 0.13.2 has to read what this version wrote."""
     secrets: dict[str, dict[str, str]] = {
         "app1": {"API_KEY": "made-up-1"},
         "app2": {"API_KEY": "made-up-2"},
@@ -108,7 +107,7 @@ def test_older_control_plane_can_restore_a_new_archive() -> None:
             assert file is not None
             restored[name] = yaml.safe_load(_decrypt_like_0_13_2(file.read(), "pw"))
     assert restored == secrets
-    # 0.13.2 refuses every other version.
+    # 0.13.2 raises on any manifest version but 1.
     assert read_backup_archive(archive, "pw").manifest.version == 1
 
 
