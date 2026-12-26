@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Callable
 
 import httpx
@@ -39,6 +40,53 @@ def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr(asyncio, "sleep", _instant)
     return delays
+
+
+@pytest.mark.parametrize("all_pages", [False, True])
+async def test_search_follows_page_tokens_only_when_requested(all_pages: bool) -> None:
+    filters = {"status": {"includes": ["running"]}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["filter"] == filters
+        if "page_token" not in body:
+            return httpx.Response(
+                200, json={"items": [{"id": "a"}], "next_page_token": "cursor"}
+            )
+        assert body["page_token"] == "cursor"
+        return httpx.Response(200, json={"items": [{"id": "b"}]})
+
+    items = await _client(handler).search("col", filters, all_pages=all_pages)
+    assert [item["id"] for item in items] == (["a", "b"] if all_pages else ["a"])
+
+
+async def test_search_retries_only_the_failed_page(retry_delays: list[float]) -> None:
+    tokens: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tokens.append(json.loads(request.content).get("page_token"))
+        if len(tokens) == 1:
+            return httpx.Response(
+                200, json={"items": [{"id": "a"}], "next_page_token": "next"}
+            )
+        if len(tokens) == 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"items": [{"id": "b"}]})
+
+    items = await _client(handler).search("col", all_pages=True)
+    assert tokens == [None, "next", "next"]
+    assert items == [{"id": "a"}, {"id": "b"}]
+    assert retry_delays == [0.5]
+
+
+async def test_search_stops_on_repeated_page_token() -> None:
+    pages = iter(["first", "second", "first"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [], "next_page_token": next(pages)})
+
+    with pytest.raises(RuntimeError, match="repeated page token"):
+        await _client(handler).search("col", all_pages=True)
 
 
 async def test_search_retries_5xx_then_succeeds(

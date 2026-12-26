@@ -245,7 +245,9 @@ class AgentDataStore(AbstractWorkflowStore):
         if filters is None:
             return []
 
-        items = await self._client.search(self._collection, filters or None)
+        items = await self._client.search(
+            self._collection, filters or None, all_pages=True
+        )
         handlers = [self._item_to_handler(item) for item in items]
         return handlers
 

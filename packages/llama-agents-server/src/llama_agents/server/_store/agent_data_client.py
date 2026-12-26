@@ -154,8 +154,10 @@ class AgentDataClient:
         filters: dict[str, Any] | None = None,
         page_size: int = 100,
         order_by: str | None = None,
+        *,
+        all_pages: bool = False,
     ) -> list[dict[str, Any]]:
-        """Search the Agent Data API and return matching items."""
+        """Return one search page, or follow continuation tokens for all matches."""
         body: dict[str, Any] = {
             "deployment_name": self._deployment_name,
             "collection": collection,
@@ -165,13 +167,24 @@ class AgentDataClient:
             body["filter"] = filters
         if order_by:
             body["order_by"] = order_by
-        resp = await self._request(
-            "POST",
-            "/api/v1/beta/agent-data/:search",
-            json=body,
-            retry_transient_errors=True,
-        )
-        return resp.json().get("items", [])
+        items: list[dict[str, Any]] = []
+        seen_tokens: set[str] = set()
+        while True:
+            resp = await self._request(
+                "POST",
+                "/api/v1/beta/agent-data/:search",
+                json=body,
+                retry_transient_errors=True,
+            )
+            page = resp.json()
+            items.extend(page.get("items", []))
+            token = page.get("next_page_token")
+            if not all_pages or not token:
+                return items
+            if token in seen_tokens:
+                raise RuntimeError("Agent Data search returned a repeated page token")
+            seen_tokens.add(token)
+            body["page_token"] = token
 
     async def create(self, collection: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create an item in the Agent Data API."""
