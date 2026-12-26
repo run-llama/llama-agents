@@ -118,9 +118,9 @@ async def test_create_backup_failure(
 async def _run_and_time_longest_step(
     work: Coroutine[Any, Any, BackupResponse],
 ) -> tuple[BackupResponse, float]:
-    """Await *work* and return the longest time it held the event loop, in seconds.
+    """Await *work* and return the most CPU time the event loop's thread used in one step.
 
-    Counts CPU time of the loop's own thread, so a busy test machine does not add to it.
+    In seconds. CPU time leaves out a busy test machine, but also blocking waits.
     """
     task = asyncio.create_task(work)
     longest = 0.0
@@ -163,7 +163,7 @@ async def test_create_backup_keeps_event_loop_responsive(
 
 @contextmanager
 def _archive_work_overlaps() -> Iterator[None]:
-    """Hold the next two archive operations until both run, which takes a thread for each."""
+    """Make archive operations wait for each other in pairs, so that two run at once."""
     barrier = threading.Barrier(2, timeout=5)
 
     def overlapping(work: Callable[..., Any]) -> Callable[..., Any]:
