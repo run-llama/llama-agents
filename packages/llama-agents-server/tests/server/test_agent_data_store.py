@@ -13,6 +13,7 @@ from llama_agents.client.protocol.serializable_events import EventEnvelopeWithMe
 from llama_agents.server import (
     HandlerQuery,
     PersistentHandler,
+    WorkflowServer,
 )
 from llama_agents.server._store.abstract_workflow_store import Status, StoredEvent
 from llama_agents.server._store.agent_data_state_store import AgentDataStateStore
@@ -23,7 +24,11 @@ from llama_agents_integration_tests.fake_agent_data import (
     create_agent_data_store,
 )
 from pydantic import BaseModel
-from server_test_fixtures import wait_for_passing  # type: ignore[import]
+from server_test_fixtures import (  # type: ignore[import]
+    get_persistence,
+    wait_for_passing,
+)
+from workflows import Workflow
 from workflows.context.serializers import JsonSerializer
 from workflows.context.state_store import DictState, InMemoryStateStore
 from workflows.context.state_store_integration import state_store_handoff
@@ -236,6 +241,27 @@ def _seed_raw_handler(
     )
     item = backend.create("test-deploy", "handlers", handler.model_dump(mode="json"))
     return item["id"]
+
+
+@pytest.mark.asyncio
+async def test_startup_recovers_handlers_past_the_first_page(
+    store: AgentDataStore, backend: FakeAgentDataBackend, simple_test_workflow: Workflow
+) -> None:
+    # Runs without ticks must be marked failed on startup, even on page two.
+    for i in range(101):
+        _seed_raw_handler(backend, handler_id=f"h{i:03}", run_id=f"run-{i}")
+    _seed_raw_handler(
+        backend, handler_id="other", run_id="other", workflow_name="other"
+    )
+
+    server = WorkflowServer(workflow_store=store)
+    server.add_workflow("wf", simple_test_workflow)
+    await get_persistence(server)._on_server_start(
+        {"wf": simple_test_workflow}, datetime.now(timezone.utc)
+    )
+
+    running = await store.query(HandlerQuery(status_in=["running"]))
+    assert [h.handler_id for h in running] == ["other"]
 
 
 @pytest.mark.asyncio

@@ -130,14 +130,19 @@ class FakeAgentDataBackend:
 
         if method == "POST" and path == "/api/v1/beta/agent-data/:search":
             body = json.loads(request.content)
+            offset = int(body.get("page_token", 0))
+            end = offset + body.get("page_size", 100)
             items = self.search(
                 body["deployment_name"],
                 body["collection"],
                 body.get("filter"),
-                body.get("page_size", 100),
+                end + 1,
                 body.get("order_by"),
             )
-            return httpx.Response(200, json={"items": items})
+            page: dict[str, Any] = {"items": items[offset:end]}
+            if len(items) > end:
+                page["next_page_token"] = str(end)
+            return httpx.Response(200, json=page)
 
         if method == "POST" and path == "/api/v1/beta/agent-data/:delete":
             body = json.loads(request.content)
