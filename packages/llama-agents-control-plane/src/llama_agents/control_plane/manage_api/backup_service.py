@@ -20,6 +20,10 @@ from ..settings import settings
 
 logger = logging.getLogger(__name__)
 
+# Each read holds a thread of asyncio's default pool, which the readiness check uses too
+# and which has only 5 threads on a machine with one CPU.
+_SECRET_READ_CONCURRENCY = 4
+
 
 def _paired_secret_name(deployment_name: str) -> str:
     return f"{deployment_name}-secrets"
@@ -28,6 +32,8 @@ def _paired_secret_name(deployment_name: str) -> str:
 class BackupService:
     def __init__(self, storage: S3BackupStorage) -> None:
         self._storage = storage
+        # Shared by all backups, so that two at once do not double the limit.
+        self._secret_reads = asyncio.Semaphore(_SECRET_READ_CONCURRENCY)
 
     async def create_backup(self) -> schema.BackupResponse:
         backup_id = generate_backup_id()
@@ -57,16 +63,18 @@ class BackupService:
 
             # Fetch secrets concurrently
             secret_results = await asyncio.gather(
-                *(k8s_client.get_secret_data(_paired_secret_name(n)) for n in names)
+                *(self._read_secret(name) for name in names)
             )
             secrets: dict[str, dict[str, str]] = {}
             for name, secret_data in zip(names, secret_results):
                 if secret_data is not None:
                     secrets[name] = secret_data
 
-            # Create archive
+            # In a thread, because a large archive would block the event loop and its
+            # health checks.
             namespace = k8s_client.get_namespace()
-            archive_data = create_backup_archive(
+            archive_data = await asyncio.to_thread(
+                create_backup_archive,
                 deployments=cleaned_crds,
                 secrets=secrets,
                 namespace=namespace,
@@ -103,6 +111,12 @@ class BackupService:
                 backup_id=backup_id,
                 status="failed",
                 error=str(e),
+            )
+
+    async def _read_secret(self, deployment_name: str) -> dict[str, str] | None:
+        async with self._secret_reads:
+            return await k8s_client.get_secret_data(
+                _paired_secret_name(deployment_name)
             )
 
     async def list_backups(self) -> schema.BackupListResponse:
@@ -145,8 +159,10 @@ class BackupService:
         try:
             # Download archive
             archive_data = await self._storage.download(request.backup_id)
-            contents = read_backup_archive(
-                archive_data, settings.backup_encryption_password
+            contents = await asyncio.to_thread(
+                read_backup_archive,
+                archive_data,
+                settings.backup_encryption_password,
             )
 
             # Safety check: refuse include_deletions with empty backup

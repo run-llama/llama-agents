@@ -2,19 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from llama_agents.control_plane.backup.archive import create_backup_archive
+from llama_agents.control_plane.backup.archive import (
+    BackupContents,
+    create_backup_archive,
+    read_backup_archive,
+)
 from llama_agents.control_plane.backup.storage import BackupInfo
-from llama_agents.control_plane.manage_api.backup_service import BackupService
-from llama_agents.core.schema.backups import RestoreRequest
+from llama_agents.control_plane.manage_api.backup_service import (
+    _SECRET_READ_CONCURRENCY,
+    BackupService,
+)
+from llama_agents.core.schema.backups import BackupResponse, RestoreRequest
 
 from .conftest import make_deployment, make_raw_crd
 
 K8S = "llama_agents.control_plane.manage_api.backup_service.k8s_client"
 SETTINGS = "llama_agents.control_plane.manage_api.backup_service.settings"
+CREATE_ARCHIVE = (
+    "llama_agents.control_plane.manage_api.backup_service.create_backup_archive"
+)
+READ_ARCHIVE = (
+    "llama_agents.control_plane.manage_api.backup_service.read_backup_archive"
+)
+ITERATIONS = "llama_agents.control_plane.backup.encryption.PBKDF2_ITERATIONS"
 
 
 @pytest.fixture
@@ -93,6 +113,119 @@ async def test_create_backup_failure(
 
     assert resp.status == "failed"
     assert resp.error is not None and "k8s down" in resp.error
+
+
+async def _run_and_time_longest_step(
+    work: Coroutine[Any, Any, BackupResponse],
+) -> tuple[BackupResponse, float]:
+    """Await *work* and return the most CPU time the event loop's thread used in one step.
+
+    In seconds. CPU time leaves out a busy test machine, but also blocking waits.
+    """
+    task = asyncio.create_task(work)
+    longest = 0.0
+    last = time.thread_time()
+    while not task.done():
+        await asyncio.sleep(0.001)
+        now = time.thread_time()
+        longest = max(longest, now - last)
+        last = now
+    return await task, longest
+
+
+@pytest.mark.asyncio
+async def test_create_backup_keeps_event_loop_responsive(
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def get_secret_data(secret_name: str) -> dict[str, str]:
+        return {"API_KEY": secret_name}
+
+    # One key per deployment at the real iteration count would take minutes.
+    monkeypatch.setattr(ITERATIONS, 1_000)
+    mock_settings.backup_encryption_password = "pw"
+    mock_k8s.get_secret_data = get_secret_data
+    mock_k8s.get_all_deployment_crds = AsyncMock(
+        return_value=[make_raw_crd(f"app{i}") for i in range(1_500)]
+    )
+
+    with patch(K8S, mock_k8s), patch(SETTINGS, mock_settings):
+        resp, longest_step = await _run_and_time_longest_step(
+            backup_service.create_backup()
+        )
+
+    assert resp.status == "completed"
+    assert resp.deployment_count == 1_500
+    assert longest_step < 0.05
+
+
+@contextmanager
+def _archive_work_overlaps() -> Iterator[None]:
+    """Make archive operations wait for each other in pairs, so that two run at once."""
+    barrier = threading.Barrier(2, timeout=5)
+
+    def overlapping(work: Callable[..., Any]) -> Callable[..., Any]:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            barrier.wait()
+            return work(*args, **kwargs)
+
+        return run
+
+    with (
+        patch(CREATE_ARCHIVE, overlapping(create_backup_archive)),
+        patch(READ_ARCHIVE, overlapping(read_backup_archive)),
+    ):
+        yield
+
+
+def _secrets_by_deployment(archive: bytes) -> dict[str, dict[str, str] | None]:
+    contents = read_backup_archive(archive, encryption_password="pw")
+    return {entry.name: entry.secret for entry in contents.entries}
+
+
+@pytest.mark.asyncio
+async def test_two_backups_at_once_are_complete_and_share_the_secret_read_limit(
+    mock_storage: AsyncMock,
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ITERATIONS, 1_000)
+    mock_settings.backup_encryption_password = "pw"
+    names = [f"app{i}" for i in range(50)]
+    mock_k8s.get_all_deployment_crds = AsyncMock(
+        side_effect=lambda: [make_raw_crd(name) for name in names]
+    )
+    running = 0
+    most_running = 0
+
+    async def get_secret_data(secret_name: str) -> dict[str, str]:
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        await asyncio.sleep(0)
+        running -= 1
+        return {"API_KEY": secret_name}
+
+    mock_k8s.get_secret_data = get_secret_data
+
+    with (
+        patch(K8S, mock_k8s),
+        patch(SETTINGS, mock_settings),
+        _archive_work_overlaps(),
+    ):
+        responses = await asyncio.gather(
+            backup_service.create_backup(), backup_service.create_backup()
+        )
+
+    assert [resp.status for resp in responses] == ["completed", "completed"]
+    assert most_running == _SECRET_READ_CONCURRENCY
+    expected = {name: {"API_KEY": f"{name}-secrets"} for name in names}
+    archives = [call.args[1] for call in mock_storage.upload.await_args_list]
+    assert [_secrets_by_deployment(archive) for archive in archives] == [expected] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +487,72 @@ async def test_restore_with_secrets(
     assert resp.status == "completed"
     mock_k8s.apply_secret.assert_awaited_once()
     mock_k8s.apply_deployment_crd.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restore_reads_archive_off_the_event_loop(
+    mock_storage: AsyncMock,
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+) -> None:
+    mock_storage.download.return_value = _make_archive_bytes([make_deployment("app1")])
+    reader_threads: list[threading.Thread] = []
+
+    def read(data: bytes, encryption_password: str | None) -> BackupContents:
+        reader_threads.append(threading.current_thread())
+        return read_backup_archive(data, encryption_password)
+
+    with (
+        patch(K8S, mock_k8s),
+        patch(SETTINGS, mock_settings),
+        patch(READ_ARCHIVE, read),
+    ):
+        resp = await backup_service.restore_backup(RestoreRequest(backup_id="b1"))
+
+    assert resp.status == "completed"
+    assert len(reader_threads) == 1
+    assert reader_threads[0] is not threading.current_thread()
+
+
+@pytest.mark.asyncio
+async def test_restore_during_a_backup(
+    mock_storage: AsyncMock,
+    backup_service: BackupService,
+    mock_k8s: MagicMock,
+    mock_settings: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ITERATIONS, 1_000)
+    mock_settings.backup_encryption_password = "pw"
+    mock_storage.download.return_value = create_backup_archive(
+        deployments=[make_deployment("restored")],
+        secrets={"restored": {"API_KEY": "from-backup"}},
+        namespace="default",
+        timestamp="2025-01-01T00:00:00Z",
+        encryption_password="pw",
+    )
+    mock_k8s.get_all_deployment_crds = AsyncMock(return_value=[make_raw_crd("live")])
+    mock_k8s.get_secret_data = AsyncMock(return_value={"API_KEY": "from-cluster"})
+
+    with (
+        patch(K8S, mock_k8s),
+        patch(SETTINGS, mock_settings),
+        _archive_work_overlaps(),
+    ):
+        backup, restore = await asyncio.gather(
+            backup_service.create_backup(),
+            backup_service.restore_backup(RestoreRequest(backup_id="b1")),
+        )
+
+    assert (backup.status, restore.status) == ("completed", "completed")
+    mock_k8s.apply_secret.assert_awaited_once_with(
+        "restored-secrets", {"API_KEY": "from-backup"}
+    )
+    mock_k8s.apply_deployment_crd.assert_awaited_once_with(make_deployment("restored"))
+    assert _secrets_by_deployment(mock_storage.upload.await_args.args[1]) == {
+        "live": {"API_KEY": "from-cluster"}
+    }
 
 
 @pytest.mark.asyncio
