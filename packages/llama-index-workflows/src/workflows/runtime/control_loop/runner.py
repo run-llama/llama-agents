@@ -45,7 +45,6 @@ from workflows.runtime.types.plugin import (
     consume_current_run,
 )
 from workflows.runtime.types.results import (
-    RetryAttempt,
     RetryDecision,
     SentEvent,
     StepFunctionResult,
@@ -230,13 +229,7 @@ class _ControlLoopRunner:
                     event=command.event,
                     workflow=self.workflow,
                     bound_events=command.bound_events,
-                    retry=RetryAttempt(
-                        retry_number=worker.attempts,
-                        first_attempt_at=worker.first_attempt_at,
-                        last_exception=worker.last_exception,
-                        last_failed_at=worker.last_failed_at,
-                        recovery_counts=dict(worker.recovery_counts),
-                    ),
+                    retry=worker.retry_attempt(),
                 )
                 result: list[StepFunctionResult] = []
                 sends: list[SentEvent] = []

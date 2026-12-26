@@ -74,6 +74,7 @@ from workflows.runtime.types.results import (
     DeleteCollectedEvent,
     DeleteWaiter,
     EmissionKey,
+    RetryAttempt,
     RetryDecision,
     StepFunctionResult,
     StepWorkerFailed,
@@ -1064,6 +1065,34 @@ def test_old_journal_retry_add_event_supersedes_queued_delayed_attempt(
     assert final_state.workers[TEST_STEP_ID].queue == []
     assert len(final_state.workers[TEST_STEP_ID].in_progress) == 1
     assert final_state.workers[TEST_STEP_ID].in_progress[0].attempts == 1
+
+
+def test_rehydrating_waiter_keeps_sibling_delayed_retry(
+    base_state: BrokerState,
+) -> None:
+    worker = base_state.workers[TEST_STEP_ID]
+    worker.queue.append(
+        EventAttempt(event=MyTestEvent(value=1), attempts=1, not_before=999.0)
+    )
+    worker.collected_waiters.append(
+        StepWorkerWaiter(
+            waiter_id="input",
+            work_item_id="suspended",
+            event=MyTestEvent(value=2),
+            waiting_for_event=OtherEvent,
+            requirements={},
+            has_requirements=True,
+            resolved_event=None,
+            retry=RetryAttempt(retry_number=1),
+        )
+    )
+
+    (tick,) = base_state.rehydrate_with_ticks()
+    state, _ = _reduce_tick(tick, base_state, 100.0)
+
+    resumed = state.workers[TEST_STEP_ID]
+    assert resumed.in_progress[0].attempts == 1
+    assert resumed.queue == worker.queue
 
 
 def test_plain_add_event_does_not_consume_queued_delayed_attempt(

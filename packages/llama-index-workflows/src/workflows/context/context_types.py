@@ -10,6 +10,7 @@ from typing_extensions import TypeVar
 from workflows.context.serializers import BaseSerializer, JsonSerializer
 from workflows.context.state_store import DictState
 from workflows.events import SerializableOptionalException
+from workflows.runtime.types.results import RetryAttempt
 
 MODEL_T = TypeVar("MODEL_T", bound=BaseModel, default=DictState)  # type: ignore[reportGeneralTypeIssues]
 
@@ -137,6 +138,8 @@ class SerializedCollectionReleasePayload(BaseModel):
 class SerializedWaiter(BaseModel):
     """Serialized representation of a waiter created by wait_for_event."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     # Unique waiter ID
     waiter_id: str
     # The original event that triggered the wait (serialized)
@@ -156,6 +159,8 @@ class SerializedWaiter(BaseModel):
     collection_release_payload: SerializedCollectionReleasePayload | None = None
     # Stable identity for the suspended work item, if available.
     work_item_id: str | None = None
+    # Older snapshots did not record the suspended attempt.
+    retry: RetryAttempt = Field(default_factory=RetryAttempt)
 
     @model_validator(mode="before")
     @classmethod

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from typing import Any
 
@@ -23,10 +24,13 @@ from workflows.errors import (
 )
 from workflows.events import (
     Event,
+    HumanResponseEvent,
+    InputRequiredEvent,
     StartEvent,
     StepFailedEvent,
     StopEvent,
     WorkflowFailedEvent,
+    WorkflowIdleEvent,
 )
 from workflows.retry_policy import (
     RetryInfo,
@@ -98,6 +102,56 @@ async def test_retry_info_after_failure_populated() -> None:
     assert str(observed[1].last_exception) == "boom"
     assert isinstance(observed[1].last_failed_at, datetime)
     assert observed[1].last_failed_at.tzinfo is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_up", ["event", "timeout", "restore"])
+async def test_wait_during_retry_keeps_attempt_budget(wake_up: str) -> None:
+    """A retry that needs more input must not get another retry on wake-up."""
+    attempts: list[RetryInfo] = []
+
+    class Flow(Workflow):
+        @step(retry_policy=_retry(2))
+        async def submit(self, ctx: Context, ev: StartEvent) -> StopEvent:
+            if not attempts:
+                attempts.append(ctx.retry_info())
+                raise ValueError("bad input")
+            try:
+                await ctx.wait_for_event(
+                    HumanResponseEvent,
+                    waiter_event=InputRequiredEvent(),
+                    requirements={"response": "corrected"},
+                    timeout=0 if wake_up == "timeout" else None,
+                )
+            except asyncio.TimeoutError:
+                pass
+            attempts.append(ctx.retry_info())
+            raise RuntimeError("final attempt failed")
+
+    workflow = Flow(timeout=5)
+    handler = workflow.run()
+    async for event in handler.stream_events():
+        if isinstance(event, InputRequiredEvent):
+            break
+    if wake_up == "restore":
+        snapshot = json.loads(json.dumps(handler.ctx.to_dict()))
+        await handler.cancel_run()
+        handler = workflow.run(ctx=Context.from_dict(workflow, snapshot))
+        # Let the rehydrated step register its requirements again.
+        async for event in handler.stream_events(expose_internal=True):
+            if isinstance(event, WorkflowIdleEvent):
+                break
+    if wake_up != "timeout":
+        handler.ctx.send_event(
+            HumanResponseEvent.model_validate({"response": "corrected"})
+        )
+
+    with pytest.raises(RuntimeError, match="final attempt failed"):
+        await handler
+    assert [info.retry_number for info in attempts] == [0, 1]
+    assert isinstance(attempts[1].last_exception, ValueError)
+    assert str(attempts[1].last_exception) == "bad input"
+    assert attempts[1].last_failed_at is not None
 
 
 def test_retry_info_outside_step_raises() -> None:
@@ -418,6 +472,34 @@ async def test_scoped_and_wildcard_mix() -> None:
 
 class _RetryEvent(Event):
     pass
+
+
+@pytest.mark.asyncio
+async def test_wait_keeps_recovery_limit() -> None:
+    class Flow(Workflow):
+        @step
+        async def start(self, ev: StartEvent) -> StopEvent:
+            raise RuntimeError("primary failed")
+
+        @catch_error(for_steps=["start", "fallback"], max_recoveries=1)
+        async def recover(self, ctx: Context, ev: StepFailedEvent) -> _RetryEvent:
+            if ev.step_name == "fallback":
+                raise RuntimeError("unexpected second recovery")
+            return _RetryEvent()
+
+        @step
+        async def fallback(self, ctx: Context, ev: _RetryEvent) -> StopEvent:
+            await ctx.wait_for_event(
+                HumanResponseEvent, waiter_event=InputRequiredEvent()
+            )
+            raise RuntimeError("fallback failed")
+
+    handler = Flow(timeout=5).run()
+    async for event in handler.stream_events():
+        if isinstance(event, InputRequiredEvent):
+            handler.ctx.send_event(HumanResponseEvent())
+    with pytest.raises(RuntimeError, match="fallback failed"):
+        await handler
 
 
 @pytest.mark.asyncio
