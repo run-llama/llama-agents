@@ -20,8 +20,8 @@ from ..settings import settings
 
 logger = logging.getLogger(__name__)
 
-# Each read holds a thread of asyncio's default pool, which the readiness check needs
-# too. That pool has at least 5 threads, so 4 leaves one free on any machine.
+# Each read holds a thread of asyncio's default pool, which the readiness check uses too
+# and which has only 5 threads on a machine with one CPU.
 _SECRET_READ_CONCURRENCY = 4
 
 
@@ -32,6 +32,8 @@ def _paired_secret_name(deployment_name: str) -> str:
 class BackupService:
     def __init__(self, storage: S3BackupStorage) -> None:
         self._storage = storage
+        # Shared by all backups, so that two at once do not double the limit.
+        self._secret_reads = asyncio.Semaphore(_SECRET_READ_CONCURRENCY)
 
     async def create_backup(self) -> schema.BackupResponse:
         backup_id = generate_backup_id()
@@ -60,13 +62,9 @@ class BackupService:
                 cleaned_crds.append(cleaned)
 
             # Fetch secrets concurrently
-            semaphore = asyncio.Semaphore(_SECRET_READ_CONCURRENCY)
-
-            async def _read_secret(name: str) -> dict[str, str] | None:
-                async with semaphore:
-                    return await k8s_client.get_secret_data(_paired_secret_name(name))
-
-            secret_results = await asyncio.gather(*(_read_secret(n) for n in names))
+            secret_results = await asyncio.gather(
+                *(self._read_secret(name) for name in names)
+            )
             secrets: dict[str, dict[str, str]] = {}
             for name, secret_data in zip(names, secret_results):
                 if secret_data is not None:
@@ -113,6 +111,12 @@ class BackupService:
                 backup_id=backup_id,
                 status="failed",
                 error=str(e),
+            )
+
+    async def _read_secret(self, deployment_name: str) -> dict[str, str] | None:
+        async with self._secret_reads:
+            return await k8s_client.get_secret_data(
+                _paired_secret_name(deployment_name)
             )
 
     async def list_backups(self) -> schema.BackupListResponse:
