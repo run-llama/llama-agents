@@ -101,6 +101,15 @@ class MemoryWorkflowStore(AbstractWorkflowStore):
             self._evict_oldest_completed()
 
     async def delete(self, query: HandlerQuery) -> int:
+        if (
+            query.handler_id_in is None
+            and query.run_id_in is None
+            and query.workflow_name_in is None
+            and query.status_in is None
+            and query.is_idle is None
+        ):
+            return 0
+
         to_delete = [
             handler_id
             for handler_id, handler in list(self.handlers.items())
