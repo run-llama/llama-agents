@@ -8,9 +8,11 @@ import json
 from typing import Any
 
 import pytest
+import time_machine
 from workflows import Context, Workflow, step
 from workflows.events import Event, StartEvent, StopEvent
 from workflows.plugins.basic import BasicRuntime, JournalRecord
+from workflows.retry_policy import retry_policy, stop_after_attempt, wait_fixed
 
 
 class GatherEvent(Event):
@@ -144,6 +146,80 @@ async def test_restored_context_runs_to_completion(runtime: BasicRuntime) -> Non
     wf, records = await _record_resumed_run(runtime)
     mid = runtime.restore(wf, None, records[: len(records) // 2])
     assert await wf.run(ctx=mid) == 3
+
+
+async def test_restore_partial_join_with_delayed_retry(runtime: BasicRuntime) -> None:
+    """A journal suffix must preserve buffered, running and delayed siblings."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finish_busy = asyncio.Event()
+    calls: list[tuple[int, int]] = []
+
+    class Batch(Workflow):
+        @step
+        async def split(self, ev: StartEvent) -> list[GatherEvent]:
+            started.set()
+            await release.wait()
+            return [GatherEvent(n=i) for i in range(3)]
+
+        @step(
+            num_workers=3,
+            retry_policy=retry_policy(wait=wait_fixed(10), stop=stop_after_attempt(2)),
+        )
+        async def work(self, ctx: Context, ev: GatherEvent) -> MidEvent:
+            attempt = ctx.retry_info().retry_number
+            calls.append((ev.n, attempt))
+            if ev.n == 1 and attempt == 0:
+                raise ValueError("retry once")
+            if ev.n == 2:
+                await finish_busy.wait()
+            return MidEvent(total=ev.n)
+
+        @step
+        async def join(self, events: list[MidEvent]) -> StopEvent:
+            return StopEvent(result=[e.total for e in events])
+
+    wf = Batch(runtime=runtime)
+    with time_machine.travel("2026-01-01T00:00:00Z", tick=False) as clock:
+        handler = wf.run()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            head = handler.ctx.to_dict()
+            release.set()
+            # Wait for one buffered result and one delayed sibling without polling.
+            async with asyncio.timeout(5):
+                async for _ in runtime.journal(handler.run_id):
+                    full = handler.ctx.to_dict()
+                    worker = full["workers"]["work"]
+                    states = full["collection_release_states"].values()
+                    if (
+                        worker["queue"]
+                        and worker["queue"][0]["not_before"] is not None
+                        and any(s["buffer"] for s in states)
+                    ):
+                        break
+                else:
+                    pytest.fail("Run ended before reaching the partial join")
+            assert len(worker["in_progress"]) == 1
+        finally:
+            await handler.cancel_run()
+
+        # Exclude cancellation and replay only ticks after the split snapshot.
+        records = await _collect(runtime, handler.run_id)
+        suffix = records[head["journal_seq"] : full["journal_seq"]]
+        restored = runtime.restore(wf, head, suffix)
+        pending = restored.to_dict()["workers"]["work"]["queue"]
+        assert pending[0]["not_before"] == worker["queue"][0]["not_before"]
+
+        # Both continuations start after the stored deadline.
+        clock.shift(11)
+        finish_busy.set()
+        for ctx in (Context.from_dict(wf, full), restored):
+            calls.clear()
+            result = await asyncio.wait_for(wf.run(ctx=ctx), timeout=5)
+            assert sorted(calls) == [(1, 1), (2, 0)]
+            assert result[0] == 0
+            assert sorted(result[1:]) == [1, 2]
 
 
 def _settled(snapshot: dict[str, Any]) -> dict[str, Any]:
