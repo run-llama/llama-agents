@@ -313,11 +313,11 @@ class AgentDataStore(AbstractWorkflowStore):
 
     async def delete(self, query: HandlerQuery) -> int:
         filters = self._build_handler_filters(query)
-        if filters is None:
+        if not filters:
             return 0
 
         # Invalidate cached IDs for matching handlers before bulk delete
-        items = await self._client.search(self._collection, filters or None)
+        items = await self._client.search(self._collection, filters)
         for item in items:
             handler_id = item["data"].get("handler_id")
             if handler_id:
@@ -326,7 +326,7 @@ class AgentDataStore(AbstractWorkflowStore):
         if not items:
             return 0
 
-        return await self._client.delete_many(self._collection, filters or {})
+        return await self._client.delete_many(self._collection, filters)
 
     # ------------------------------------------------------------------
     # Event journal

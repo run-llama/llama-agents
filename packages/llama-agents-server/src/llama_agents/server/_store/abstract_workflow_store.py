@@ -195,7 +195,9 @@ class AbstractWorkflowStore(ABC):
     async def update(self, handler: PersistentHandler) -> None: ...
 
     @abstractmethod
-    async def delete(self, query: HandlerQuery) -> int: ...
+    async def delete(self, query: HandlerQuery) -> int:
+        """Delete matching handlers. With no filters, delete nothing and return zero."""
+        ...
 
     @abstractmethod
     async def append_event(

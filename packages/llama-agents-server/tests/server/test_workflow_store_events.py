@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from llama_agents.client.protocol.serializable_events import EventEnvelopeWithMetadata
 from llama_agents.server import (
     AbstractWorkflowStore,
+    HandlerQuery,
     MemoryWorkflowStore,
+    PersistentHandler,
     SqliteWorkflowStore,
 )
 from llama_agents.server._store.abstract_workflow_store import StoredEvent
@@ -102,6 +105,34 @@ def store(
         return SqliteWorkflowStore(str(tmp_path / "test.sqlite"), poll_interval=0.05)
     else:
         return create_agent_data_store(FakeAgentDataBackend(), monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_delete_requires_a_handler_filter(store: AbstractWorkflowStore) -> None:
+    class UnfilteredQuery(HandlerQuery):
+        pass
+
+    await store.update(
+        PersistentHandler(handler_id="active", workflow_name="one", status="running")
+    )
+    await store.update(
+        PersistentHandler(
+            handler_id="idle",
+            workflow_name="two",
+            status="running",
+            idle_since=datetime.now(timezone.utc),
+        )
+    )
+
+    assert await store.delete(HandlerQuery()) == 0
+    assert await store.delete(UnfilteredQuery()) == 0
+    assert {h.handler_id for h in await store.query(HandlerQuery())} == {
+        "active",
+        "idle",
+    }
+
+    assert await store.delete(HandlerQuery(is_idle=False)) == 1
+    assert [h.handler_id for h in await store.query(HandlerQuery())] == ["idle"]
 
 
 @pytest.mark.asyncio
