@@ -32,6 +32,7 @@ from workflows.events import (
     SerializableEventType,
     SerializableException,
     SerializableOptionalEvent,
+    SerializableOptionalException,
 )
 from workflows.runtime.types.step_id import StepId
 
@@ -96,7 +97,7 @@ class RetryAttempt:
 
     retry_number: int = 0
     first_attempt_at: float = 0.0
-    last_exception: Exception | None = None
+    last_exception: SerializableOptionalException = None
     last_failed_at: float | None = None
     recovery_counts: dict[str, int] = dataclasses.field(default_factory=dict)
 
@@ -277,6 +278,13 @@ class StepWorkerWaiter(Generic[EventType]):
     # Stable identity for the suspended work item. Used to rebuild implicit
     # waiter IDs across retries, serialization, and resume.
     work_item_id: str | None = None
+    # A suspended step resumes the same attempt, including its recovery budget.
+    retry: RetryAttempt = dataclasses.field(default_factory=RetryAttempt)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "retry" not in state:
+            self.retry = RetryAttempt()
 
 
 @dataclass()

@@ -32,6 +32,7 @@ from workflows.runtime.types.commands import CommandQueueEvent
 from workflows.runtime.types.results import (
     CollectionReleasePayload,
     EmissionKey,
+    RetryAttempt,
     StepWorkerState,
     StepWorkerWaiter,
 )
@@ -312,6 +313,11 @@ def _rehydrate_broker(
                         event=waiter.event,
                         step_id=step_id,
                         bound_events=waiter.bound_events,
+                        attempts=waiter.retry.retry_number,
+                        first_attempt_at=waiter.retry.first_attempt_at,
+                        last_exception=waiter.retry.last_exception,
+                        last_failed_at=waiter.retry.last_failed_at,
+                        recovery_counts=dict(waiter.retry.recovery_counts),
                         scope_path=waiter.scope_path,
                         origin_namespace=path,
                         collection_release_payload=waiter.collection_release_payload,
@@ -413,6 +419,7 @@ def _broker_to_serialized(
                     waiter.collection_release_payload, serializer
                 ),
                 work_item_id=waiter.work_item_id,
+                retry=waiter.retry,
             )
             for waiter in worker_state.collected_waiters
         ]
@@ -575,6 +582,7 @@ def _load_broker_from_serialized(
                     scope_path=tuple(waiter_data.scope_path),
                     collection_release_payload=waiter_payload,
                     work_item_id=waiter_data.work_item_id,
+                    retry=waiter_data.retry,
                 )
             )
 
@@ -882,6 +890,22 @@ class EventAttempt:
     collection_release_payload: CollectionReleasePayload | None = None
     work_item_id: str | None = None
 
+    @classmethod
+    def from_waiter(cls, waiter: StepWorkerWaiter) -> EventAttempt:
+        """Resume the same suspended attempt on either an answer or a timeout."""
+        return cls(
+            event=waiter.event,
+            bound_events=waiter.bound_events,
+            attempts=waiter.retry.retry_number,
+            first_attempt_at=waiter.retry.first_attempt_at,
+            last_exception=waiter.retry.last_exception,
+            last_failed_at=waiter.retry.last_failed_at,
+            recovery_counts=dict(waiter.retry.recovery_counts),
+            scope_path=waiter.scope_path,
+            collection_release_payload=waiter.collection_release_payload,
+            work_item_id=waiter.work_item_id,
+        )
+
     def _copy(self) -> EventAttempt:
         return EventAttempt(
             event=self.event,
@@ -993,6 +1017,15 @@ class InProgressState:
         self.__dict__.setdefault("invocation_id", None)
         self.__dict__.setdefault("received", set())
         self.__dict__.setdefault("collect_generations", {})
+
+    def retry_attempt(self) -> RetryAttempt:
+        return RetryAttempt(
+            retry_number=self.attempts,
+            first_attempt_at=self.first_attempt_at,
+            last_exception=self.last_exception,
+            last_failed_at=self.last_failed_at,
+            recovery_counts=dict(self.recovery_counts),
+        )
 
     def _deepcopy(self) -> InProgressState:
         return InProgressState(

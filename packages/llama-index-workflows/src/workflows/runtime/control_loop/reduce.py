@@ -958,6 +958,7 @@ def _apply_step_result(
             scope_path=this_execution.scope_path,
             collection_release_payload=this_execution.shared_state.collection_release_payload,
             work_item_id=this_execution.work_item_id,
+            retry=this_execution.retry_attempt(),
         )
         if existing is not None:
             worker_state.collected_waiters[existing] = new_waiter
@@ -1532,13 +1533,7 @@ def _resolve_waiters(
                 # waiter record: original trigger, stream scope, collect batch.
                 commands.extend(
                     _add_or_enqueue_event(
-                        EventAttempt(
-                            event=wait_condition.event,
-                            bound_events=wait_condition.bound_events,
-                            scope_path=wait_condition.scope_path,
-                            collection_release_payload=wait_condition.collection_release_payload,
-                            work_item_id=wait_condition.work_item_id,
-                        ),
+                        EventAttempt.from_waiter(wait_condition),
                         step_id,
                         state,
                         path,
@@ -1805,11 +1800,14 @@ def _consume_superseded_delayed_attempt(
     same journal's failure tick, also queues the attempt with a not_before.
     Without this, replaying an old journal double-represents the retry: the
     TickAddEvent dispatches one copy while the phantom queued attempt blocks
-    idle release and re-runs the step after a resume. The current retry path
-    never emits attempts-bearing TickAddEvents, so this only matches
-    old-format journals.
+    idle release and re-runs the step after a resume. Rehydrating a
+    suspended retry also carries its attempt count, but must not consume
+    a different work item's queued retry.
     """
-    if not tick.attempts:
+    if not tick.attempts or any(
+        waiter.work_item_id == tick.work_item_id
+        for waiter in worker_state.collected_waiters
+    ):
         return
     match = next(
         (
@@ -1938,13 +1936,7 @@ def _process_waiter_timeout_tick(
     waiter.timed_out = True
     # Timeout resumes the suspended work item whole, like waiter resolution.
     subcommands = _add_or_enqueue_event(
-        EventAttempt(
-            event=waiter.event,
-            bound_events=waiter.bound_events,
-            scope_path=waiter.scope_path,
-            collection_release_payload=waiter.collection_release_payload,
-            work_item_id=waiter.work_item_id,
-        ),
+        EventAttempt.from_waiter(waiter),
         step_id,
         broker,
         descent.path,
