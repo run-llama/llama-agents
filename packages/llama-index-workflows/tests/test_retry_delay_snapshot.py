@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from itertools import count
 from typing import Any
 
 import pytest
@@ -322,7 +323,9 @@ async def test_snapshot_rebuild_with_unseeded_random_policy() -> None:
 
 
 @pytest.mark.asyncio
-async def test_snapshot_preserves_true_first_attempt_at() -> None:
+async def test_snapshot_preserves_true_first_attempt_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Snapshots carry the journaled dispatch time, not the rebuild clock.
 
     Regression: snapshots are rebuilt by replaying ticks, and replaying the
@@ -331,6 +334,8 @@ async def test_snapshot_preserves_true_first_attempt_at() -> None:
     the origin of elapsed-based retry budgets (stop_after_delay) forward on
     every snapshot, so a resumed run's budget silently restarted.
     """
+    # Dispatch and failure can fall in the same wall-clock tick on Windows.
+    monkeypatch.setattr(time, "time", count(time.time(), 0.001).__next__)
     wf = FlakyWorkflow(timeout=10.0)
     handler = wf.run()
 
