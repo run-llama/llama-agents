@@ -20,8 +20,7 @@ from workflows.runtime.types.plugin import (
     as_snapshottable_adapter,
     as_v2_runtime_compatibility_shim,
 )
-from workflows.runtime.types.step_id import StepId
-from workflows.runtime.types.ticks import TickAddEvent, TickCancelRun, WorkflowTick
+from workflows.runtime.types.ticks import TickCancelRun, WorkflowTick
 
 if TYPE_CHECKING:
     from workflows.context.serializers import BaseSerializer
@@ -116,17 +115,8 @@ class ExternalContext(Generic[MODEL_T, RunResultT]):
 
     def send_event(self, message: Event, step: str | None = None) -> None:
         """Send an event into the workflow."""
-        if step is not None:
-            self._workflow._validate_valid_step_message(step, message)
-
-        self._execute_task(
-            self._external_adapter.send_event(
-                TickAddEvent(
-                    event=message,
-                    step_id=StepId.root(step) if step is not None else None,
-                )
-            )
-        )
+        tick = self._workflow._external_event_tick(message, step)
+        self._execute_task(self._external_adapter.send_event(tick))
 
     async def running_steps(self) -> list[str]:
         """Get list of currently running step names."""
