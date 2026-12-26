@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from .encryption import decrypt, encrypt
+from .encryption import ArchiveCipher
 
 # Metadata keys to preserve when cleaning resources for backup.
 # Everything else (resourceVersion, uid, creationTimestamp, generation,
@@ -121,7 +121,8 @@ def create_backup_archive(
         Bytes of the .tar.gz archive.
     """
     buf = io.BytesIO()
-    omit_secrets = not encryption_password and not allow_plaintext_secrets
+    cipher = ArchiveCipher(encryption_password) if encryption_password else None
+    omit_secrets = cipher is None and not allow_plaintext_secrets
 
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         # Write manifest
@@ -146,8 +147,8 @@ def create_backup_archive(
             secret_data = secrets.get(name)
             if secret_data is not None and not omit_secrets:
                 secret_yaml = yaml.dump(secret_data, default_flow_style=False).encode()
-                if encryption_password:
-                    encrypted = encrypt(secret_yaml, encryption_password)
+                if cipher is not None:
+                    encrypted = cipher.encrypt(secret_yaml)
                     _add_bytes_to_tar(tar, f"{name}.secret.enc", encrypted)
                 else:
                     _add_bytes_to_tar(tar, f"{name}.secret.yaml", secret_yaml)
@@ -178,6 +179,7 @@ def read_backup_archive(
         cryptography.exceptions.InvalidTag: If decryption fails.
     """
     buf = io.BytesIO(data)
+    cipher = None if encryption_password is None else ArchiveCipher(encryption_password)
     cr_files: dict[str, dict[str, Any]] = {}
     secret_files: dict[str, dict[str, str]] = {}
     meta_files: dict[str, dict[str, Any]] = {}
@@ -197,12 +199,12 @@ def read_backup_archive(
                 manifest_data = json.loads(content)
             elif name.endswith(".secret.enc"):
                 deploy_name = name.removesuffix(".secret.enc")
-                if encryption_password is None:
+                if cipher is None:
                     raise ValueError(
                         f"Archive contains encrypted secrets but no password provided "
                         f"(file: {name})"
                     )
-                decrypted = decrypt(content, encryption_password)
+                decrypted = cipher.decrypt(content)
                 secret_files[deploy_name] = yaml.safe_load(decrypted)
             elif name.endswith(".meta.json"):
                 deploy_name = name.removesuffix(".meta.json")
