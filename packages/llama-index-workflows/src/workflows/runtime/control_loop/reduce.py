@@ -961,8 +961,18 @@ def _apply_step_result(
         )
         if existing is not None:
             current = worker_state.collected_waiters[existing]
-            if current.resolved_event is not None:
-                return
+            resolved = current.resolved_event
+            if resolved is not None:
+                # A restored waiter can receive an answer before its filter is
+                # re-registered. Check that answer against the recovered filter.
+                missing_requirements = (
+                    current.has_requirements and not current.requirements
+                )
+                if not missing_requirements or all(
+                    getattr(resolved, key, None) == expected
+                    for key, expected in result.requirements.items()
+                ):
+                    return
             worker_state.collected_waiters[existing] = new_waiter
         else:
             worker_state.collected_waiters.append(new_waiter)

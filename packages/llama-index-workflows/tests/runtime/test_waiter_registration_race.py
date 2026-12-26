@@ -33,8 +33,18 @@ class WaiterWorkflow(Workflow):
 WAIT_STEP = StepId.root("wait")
 
 
-@pytest.mark.parametrize("checkpoint", [False, True])
-def test_requirements_refresh_preserves_unconsumed_answer(checkpoint: bool) -> None:
+@pytest.mark.parametrize(
+    ("checkpoint", "answer"),
+    [
+        (None, "yes"),
+        ("after_answer", "yes"),
+        ("before_answer", "yes"),
+        ("before_answer", "no"),
+    ],
+)
+def test_requirements_refresh_preserves_only_matching_answer(
+    checkpoint: str | None, answer: str
+) -> None:
     workflow = WaiterWorkflow()
     state = BrokerState.from_workflow(workflow)
     state.is_running = True
@@ -61,10 +71,14 @@ def test_requirements_refresh_preserves_unconsumed_answer(checkpoint: bool) -> N
         )
         if isinstance(c, CommandRunWorker)
     )
-    state, commands = _reduce_tick(TickAddEvent(event=Answer(value="yes")), state, 1.0)
+    serializer = JsonSerializer()
+    if checkpoint == "before_answer":
+        state = BrokerState.from_serialized(
+            state.to_serialized(serializer), workflow, serializer
+        )
+    state, commands = _reduce_tick(TickAddEvent(event=Answer(value=answer)), state, 1.0)
     continuation = next(c for c in commands if isinstance(c, CommandRunWorker))
-    if checkpoint:
-        serializer = JsonSerializer()
+    if checkpoint == "after_answer":
         state = BrokerState.from_serialized(
             state.to_serialized(serializer), workflow, serializer
         )
@@ -88,6 +102,10 @@ def test_requirements_refresh_preserves_unconsumed_answer(checkpoint: bool) -> N
     )
     waiters = state.workers[WAIT_STEP].collected_waiters
     assert len(waiters) == 1
+    if answer == "no":
+        assert waiters[0].resolved_event is None
+        assert waiters[0].requirements == {"value": "yes"}
+        return
     assert waiters[0].resolved_event == Answer(value="yes")
     state, _ = _reduce_tick(
         TickStepResult(
