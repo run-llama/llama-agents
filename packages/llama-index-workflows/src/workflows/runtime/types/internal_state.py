@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 from workflows._catch_error import _collect_catch_error_handlers
 from workflows._event_matching import step_accepts_type
 from workflows._stream_levels import event_types, stream_level_types_by_producer
-from workflows.collect import Collect, Take
+from workflows.collect import Buffer, Collect, Take
 from workflows.context.context_types import (
     CURRENT_SERIALIZED_VERSION,
     SerializedCollectionReleasePayload,
@@ -105,6 +105,8 @@ class CollectionReleaseState:
     stream_id: str
     buffer: list[Event] = field(default_factory=list)
     released: bool = False
+    # Full batches already dispatched. The buffer holds only the remainder.
+    batches_sent: int = 0
 
     def _copy(self) -> CollectionReleaseState:
         return dataclasses.replace(self, buffer=list(self.buffer))
@@ -452,6 +454,7 @@ def _broker_to_serialized(
                 stream_id=release.stream_id,
                 buffer=[serializer.serialize(ev) for ev in release.buffer],
                 released=release.released,
+                batches_sent=release.batches_sent,
             )
             for key, release in state.collection_release_states.items()
         },
@@ -510,6 +513,7 @@ def _load_broker_from_serialized(
             stream_id=release.stream_id,
             buffer=[serializer.deserialize(ev) for ev in release.buffer],
             released=release.released,
+            batches_sent=release.batches_sent,
         )
         for key, release in serialized.collection_release_states.items()
     }
@@ -676,7 +680,12 @@ def _binding_id(
     """Build a stable id for one static source-to-collect-step binding."""
     type_names = ",".join(f"{t.__module__}.{t.__qualname__}" for t in item_types)
     card = policy.cardinality
-    card_repr = f"Take({card.n})" if isinstance(card, Take) else type(card).__name__
+    if isinstance(card, Buffer):
+        card_repr = f"Buffer({card.size})"
+    elif isinstance(card, Take):
+        card_repr = f"Take({card.n})"
+    else:
+        card_repr = type(card).__name__
     return f"{source_step}->{target_step}:{type_names}:{card_repr}:nearest"
 
 
@@ -1021,6 +1030,7 @@ def _serialize_release_payload(
         return None
     return SerializedCollectionReleasePayload(
         binding_id=payload.binding_id,
+        batch_index=payload.batch_index,
         stream_id=payload.stream_id,
         events=[serializer.serialize(ev) for ev in payload.events],
         output_scope_path=list(payload.output_scope_path),
@@ -1035,6 +1045,7 @@ def _deserialize_release_payload(
         return None
     return CollectionReleasePayload(
         binding_id=payload.binding_id,
+        batch_index=payload.batch_index,
         stream_id=payload.stream_id,
         events=[serializer.deserialize(ev) for ev in payload.events],
         output_scope_path=tuple(payload.output_scope_path),

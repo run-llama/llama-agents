@@ -176,6 +176,7 @@ class CollectionReleasePayload:
     stream_id: str
     events: list[Event]
     output_scope_path: tuple[str, ...]
+    batch_index: int = 0
 
     def _copy(self) -> CollectionReleasePayload:
         return CollectionReleasePayload(
@@ -183,6 +184,7 @@ class CollectionReleasePayload:
             stream_id=self.stream_id,
             events=list(self.events),
             output_scope_path=self.output_scope_path,
+            batch_index=self.batch_index,
         )
 
     def as_event(self) -> CollectionReleaseEvent:
@@ -201,14 +203,12 @@ class CollectionReleasePayload:
     def work_item_id(self) -> str:
         """Stable work item id for this collect invocation.
 
-        Collect invocations are fired directly (not via a routed tick), so the
-        monotonic work-item counter never sees them. Their stream+binding key is
-        already unique and carried on the payload across serialize/resume, so use
-        it as the work item id. This keeps two collect invocations of the same
-        step distinct and lets a suspended collect invocation recreate the same
-        implicit waiter id on resume.
+        Direct releases bypass the routed work-item counter. Keep the
+        original id for the first release and distinguish subsequent batches
+        so concurrent invocations do not share implicit waiters.
         """
-        return f"work_item_collect_{self.stream_id}:{self.binding_id}"
+        key = f"work_item_collect_{self.stream_id}:{self.binding_id}"
+        return f"{key}:batch:{self.batch_index}" if self.batch_index else key
 
 
 # Tick wire format for the payload's member events: the same SerializableEvent
@@ -223,6 +223,7 @@ def _serialize_release_payload_value(
         return None
     return {
         "binding_id": payload.binding_id,
+        **({"batch_index": payload.batch_index} if payload.batch_index else {}),
         "stream_id": payload.stream_id,
         "events": _payload_events_adapter.dump_python(payload.events),
         "output_scope_path": list(payload.output_scope_path),
@@ -234,6 +235,7 @@ def _deserialize_release_payload_value(data: Any) -> CollectionReleasePayload | 
         return data
     return CollectionReleasePayload(
         binding_id=data["binding_id"],
+        batch_index=data.get("batch_index", 0),
         stream_id=data["stream_id"],
         events=_payload_events_adapter.validate_python(data["events"]),
         output_scope_path=tuple(data["output_scope_path"]),

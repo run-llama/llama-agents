@@ -132,6 +132,7 @@ class SerializedCollectionReleasePayload(BaseModel):
     stream_id: str
     events: list[str] = Field(default_factory=list)
     output_scope_path: list[str] = Field(default_factory=list)
+    batch_index: int = 0
 
 
 class SerializedWaiter(BaseModel):
@@ -217,6 +218,7 @@ class SerializedCollectionReleaseState(BaseModel):
     stream_id: str
     buffer: list[str] = Field(default_factory=list)
     released: bool = False
+    batches_sent: int = 0
 
 
 class SerializedContext(BaseModel):

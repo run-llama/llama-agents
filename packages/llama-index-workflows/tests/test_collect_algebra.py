@@ -170,7 +170,9 @@ def test_unknown_cardinality_raises_clear_error() -> None:
     class Weird(Cardinality):
         pass
 
-    with pytest.raises(WorkflowValidationError, match="All\\(\\) or Take\\(n\\)"):
+    with pytest.raises(
+        WorkflowValidationError, match="All\\(\\), Take\\(n\\) or Buffer\\(size\\)"
+    ):
 
         @free_step(workflow=_W)
         async def join(  # type: ignore[unused-ignore]

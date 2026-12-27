@@ -27,7 +27,7 @@ from typing import Union
 
 from pydantic import BaseModel
 
-from .collect import All, Collect, Take
+from .collect import All, Buffer, Collect, Take
 from .errors import WorkflowValidationError
 from .events import Event, EventType
 from .resource import ResourceDefinition, ResourceDescriptor
@@ -240,9 +240,9 @@ def _event_list_element_types(annotation: Any) -> list[Any] | None:
 
 def _validate_collect_marker(marker: Collect, name: str) -> None:
     """Reject Collect cardinalities outside the supported contract."""
-    if not isinstance(marker.cardinality, (All, Take)):
+    if not isinstance(marker.cardinality, (All, Take, Buffer)):
         raise WorkflowValidationError(
-            f"Collect cardinality on {name!r} must be All() or Take(n). "
+            f"Collect cardinality on {name!r} must be All(), Take(n) or Buffer(size). "
             "Other cardinalities are not supported."
         )
 
