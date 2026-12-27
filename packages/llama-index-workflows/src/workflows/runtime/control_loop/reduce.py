@@ -1619,8 +1619,17 @@ def _route_member_to_collect_step(
     release_state = _release_state_for(state, stream_id, binding)
     if not release_state.released:
         release_state.buffer.append(tick.event)
+        batch_index = release_state.batches_sent
         release = _release_on_item(binding, release_state)
         if release is not None:
+            # A full batch may finish before the next member arrives. Count
+            # each batch separately and keep the parent's slot until close.
+            if release_state.batches_sent and len(tick.scope_path) > 1:
+                commands.extend(
+                    _adjust_open_work_items(
+                        state, tick.scope_path[-2], 1, path, now_seconds
+                    )
+                )
             commands.extend(
                 _fire_collection_release(
                     binding,
@@ -1630,6 +1639,7 @@ def _route_member_to_collect_step(
                     tuple(tick.scope_path[:-1]),
                     path,
                     now_seconds,
+                    batch_index=batch_index,
                 )
             )
     commands.extend(_adjust_open_work_items(state, stream_id, -1, path, now_seconds))

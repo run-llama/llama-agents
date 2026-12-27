@@ -14,7 +14,7 @@ A bare ``list[E]`` parameter is exactly equivalent to ``Collect(All())`` — fir
 once when the stream closes with every collected event. ``Annotated[list[E],
 Collect()]`` is an explicit, grep-able synonym for the same default.
 
-Only ``All`` and ``Take`` are supported; any other cardinality raises a
+Only ``All``, ``Take`` and ``Buffer`` are supported; any other cardinality raises a
 validation error instead of silently picking the wrong semantics. ``Collect``
 takes keyword-style construction, so future selection knobs can be added
 without breaking existing signatures.
@@ -50,7 +50,7 @@ class Cardinality:
     """Base class for a collection-collect release strategy.
 
     Subclasses describe *when* a collect-mode step fires and *which* members it
-    receives. Instantiate one of ``All`` / ``Take`` — the base class itself is
+    receives. Instantiate one of ``All`` / ``Take`` / ``Buffer`` — the base class itself is
     not a usable strategy.
     """
 
@@ -74,6 +74,25 @@ class Take(Cardinality):
     def __post_init__(self) -> None:
         if not isinstance(self.n, int) or self.n < 1:
             raise ValueError("Take(n) requires an integer n >= 1")
+
+
+@dataclass(frozen=True)
+class Buffer(Cardinality):
+    """Release non-overlapping batches of ``size`` events in arrival order.
+
+    A final partial batch is released at stream close. An empty stream fires
+    once with ``[]``, just like ``All``. Exact multiples have no extra empty batch.
+    """
+
+    size: int
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.size, bool)
+            or not isinstance(self.size, int)
+            or self.size < 1
+        ):
+            raise ValueError("Buffer(size) requires a positive integer")
 
 
 @dataclass(frozen=True)

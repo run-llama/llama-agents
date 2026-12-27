@@ -11,7 +11,7 @@ from workflows._event_matching import (
     step_accepts_event,
     step_accepts_type,
 )
-from workflows.collect import Collect, Take
+from workflows.collect import Buffer, Collect, Take
 from workflows.errors import (
     WorkflowRuntimeError,
 )
@@ -219,6 +219,14 @@ def _close_collection_stream(
         )
         release = _release_on_close(binding, release_state)
         if release is None:
+            # Full batches accounted for themselves. With no tail, return
+            # the parent reservation made when this child stream opened.
+            if release_state.batches_sent and stream.scope_path:
+                commands.extend(
+                    _adjust_open_work_items(
+                        state, stream.scope_path[-1], -1, path, now_seconds
+                    )
+                )
             continue
         commands.extend(
             _fire_collection_release(
@@ -229,6 +237,7 @@ def _close_collection_stream(
                 tuple(stream.scope_path),
                 path,
                 now_seconds,
+                batch_index=release_state.batches_sent,
             )
         )
     return commands
@@ -335,6 +344,13 @@ def _release_state_for(
 def _release_on_item(
     binding: CollectionBinding, release_state: CollectionReleaseState
 ) -> list[Event] | None:
+    card = binding.policy.cardinality
+    if isinstance(card, Buffer):
+        if len(release_state.buffer) < card.size:
+            return None
+        batch, release_state.buffer = release_state.buffer, []
+        release_state.batches_sent += 1
+        return batch
     threshold = _take_threshold(binding.policy)
     if threshold is None or len(release_state.buffer) < threshold:
         return None
@@ -345,7 +361,9 @@ def _release_on_item(
 def _release_on_close(
     binding: CollectionBinding, release_state: CollectionReleaseState
 ) -> list[Event] | None:
-    if release_state.released:
+    if release_state.released or (
+        release_state.batches_sent and not release_state.buffer
+    ):
         return None
     release_state.released = True
     threshold = _take_threshold(binding.policy)
@@ -362,6 +380,8 @@ def _fire_collection_release(
     output_stack: tuple[str, ...],
     path: tuple[str, ...],
     now_seconds: float,
+    *,
+    batch_index: int = 0,
 ) -> list[WorkflowCommand]:
     # Inline import breaks the reduce<->streams cycle: _add_or_enqueue_event is
     # the shared dispatch primitive owned by reduce.py, which imports this module
@@ -373,6 +393,7 @@ def _fire_collection_release(
         stream_id=stream_id,
         events=list(events),
         output_scope_path=output_stack,
+        batch_index=batch_index,
     )
     return _add_or_enqueue_event(
         EventAttempt(

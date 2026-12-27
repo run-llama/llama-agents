@@ -148,6 +148,40 @@ class FastestWins(Workflow):
 
 `Take(1)` stops after whichever task finishes first. The other tasks keep running. Nothing cancels them. They just never reach the join. A plain `list[Done]` parameter is the same as `Annotated[list[Done], Collect(All())]`. `Collect()` with no argument writes that same default in a way that is easier to search for in code.
 
+### Process results in batches
+
+Use `Collect(Buffer(size=...))` when each call to a downstream service should
+handle at most a fixed number of results. Unlike `Take`, this keeps consuming
+the stream after the first batch. For example, to send up to 32 completed
+items per write:
+
+```python
+from typing import Annotated
+
+from workflows import step
+from workflows.collect import Buffer, Collect
+
+# Inside a workflow with a step producing a list of Done events:
+@step(num_workers=1)
+async def write_batch(
+    self, events: Annotated[list[Done], Collect(Buffer(size=32))]
+) -> None:
+    if events:
+        await self.sink.write_many(events)
+```
+
+With 65 results, the step receives two batches of 32 and one of 1. Batches
+follow arrival order within each fan-out. A full batch can start before the
+remaining work finishes. An exact multiple has no trailing empty batch.
+Returning an empty list opens a stream and releases one empty batch at close.
+Returning `None` opens no stream.
+
+Each binding groups its own results. Multiple workers may process batches
+concurrently. Use one worker if writes must run serially. Buffering limits
+the number of events per invocation, not the number of queued invocations.
+A retry or resume can run a batch again, so make external writes idempotent.
+
+
 ## Fan-in with mixed event types
 
 A batch does not have to be one event type. `list[A | B]` collects a flat batch of both types, and the step receives either one:
