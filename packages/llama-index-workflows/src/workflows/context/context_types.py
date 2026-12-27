@@ -149,6 +149,8 @@ class SerializedWaiter(BaseModel):
     has_requirements: bool = Field(default=False)
     # Resolved event if available (serialized), None otherwise
     resolved_event: str | None = None
+    # Whether the waiter has already timed out (so resume still raises TimeoutError)
+    timed_out: bool = False
     # Originating work record: collection stream scope of the suspended work
     # item (innermost stream id last).
     scope_path: list[str] = Field(default_factory=list)
