@@ -679,7 +679,8 @@ async def test_parallel_implicit_waiters_are_not_collapsed() -> None:
         if isinstance(ev, InputRequiredEvent):
             prefixes.add(ev.prefix)
             if len(prefixes) == 3:
-                handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+                for _ in range(3):
+                    handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
                 break
 
     assert prefixes == {"approve a", "approve b", "approve c"}
@@ -737,7 +738,8 @@ async def test_parallel_identical_implicit_waiters_are_not_collapsed() -> None:
         if isinstance(ev, InputRequiredEvent):
             input_required_count += 1
             if input_required_count == 3:
-                handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+                for _ in range(3):
+                    handler.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
                 break
 
     assert input_required_count == 3
@@ -772,13 +774,36 @@ async def test_parallel_implicit_waiters_survive_snapshot_resume() -> None:
     await handler.cancel_run()
 
     resumed = workflow.run(ctx=Context.from_dict(workflow, ctx_dict))
-    resumed.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
+    for _ in range(3):
+        resumed.ctx.send_event(HumanResponseEvent(response="approved"))  # type: ignore
     result = await resumed
     assert result == [
         ("a", "approved"),
         ("b", "approved"),
         ("c", "approved"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_parallel_waiters_consume_one_matching_event_each() -> None:
+    """One HumanResponseEvent must resolve at most one unresolved wait_for_event
+    waiter, and a second response must not overwrite an already-resolved waiter."""
+    workflow = ParallelImplicitWaiterWorkflow(timeout=2.0)
+    handler = workflow.run()
+    shown: list[str] = []
+
+    async for ev in handler.stream_events():
+        if isinstance(ev, InputRequiredEvent):
+            shown.append(ev.prefix)
+            if len(shown) == 3:
+                for prefix in shown:
+                    answer = "yes" if prefix == "approve a" else "no"
+                    handler.ctx.send_event(HumanResponseEvent(response=answer))  # type: ignore
+                break
+
+    assert set(shown) == {"approve a", "approve b", "approve c"}
+    result = await handler
+    assert sorted(answer for _, answer in result) == ["no", "no", "yes"]
 
 
 @pytest.mark.asyncio
