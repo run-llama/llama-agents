@@ -782,6 +782,78 @@ async def test_parallel_implicit_waiters_survive_snapshot_resume() -> None:
 
 
 @pytest.mark.asyncio
+async def test_timed_out_waiter_survives_snapshot_resume() -> None:
+    """A waiter that already timed out must keep timed_out=True across
+    Context.to_dict()/from_dict() so resuming raises TimeoutError instead of
+    silently re-waiting with no prompt."""
+    entered_retry = asyncio.Event()
+    timed_out_before = 0
+    timed_out_after = 0
+
+    class TimeoutRetryWorkflow(Workflow):
+        @step(
+            retry_policy=retry_policy(wait=wait_fixed(0.5), stop=stop_after_attempt(2))
+        )
+        async def ask(self, ctx: Context, ev: StartEvent) -> StopEvent:
+            nonlocal timed_out_before
+            try:
+                res = await ctx.wait_for_event(
+                    HumanResponseEvent,
+                    waiter_event=InputRequiredEvent(prefix="Approve?"),  # type: ignore
+                    timeout=0.05,
+                )
+                return StopEvent(result=f"approved:{res.response}")
+            except asyncio.TimeoutError:
+                timed_out_before += 1
+                entered_retry.set()
+                raise
+
+    workflow = TimeoutRetryWorkflow(
+        timeout=5.0,
+        serializer=JsonSerializer(allowed_types=[HumanResponseEvent, StartEvent]),
+    )
+    handler = workflow.run()
+    await asyncio.wait_for(entered_retry.wait(), timeout=2.0)
+
+    # Snapshot once the failed attempt has returned control and entered retry wait.
+    ctx_dict = handler.ctx.to_dict()
+    waiters = [
+        w for wd in ctx_dict["workers"].values() for w in wd["collected_waiters"]
+    ]
+    assert len(waiters) == 1
+    assert waiters[0]["timed_out"] is True
+    await handler.cancel_run()
+
+    class ResumedTimeoutRetryWorkflow(Workflow):
+        @step(
+            retry_policy=retry_policy(wait=wait_fixed(0.05), stop=stop_after_attempt(2))
+        )
+        async def ask(self, ctx: Context, ev: StartEvent) -> StopEvent:
+            nonlocal timed_out_after
+            try:
+                res = await ctx.wait_for_event(
+                    HumanResponseEvent,
+                    waiter_event=InputRequiredEvent(prefix="Approve?"),  # type: ignore
+                    timeout=0.05,
+                )
+                return StopEvent(result=f"approved:{res.response}")
+            except asyncio.TimeoutError:
+                timed_out_after += 1
+                return StopEvent(result="timed_out_preserved")
+
+    ResumedTimeoutRetryWorkflow.__name__ = TimeoutRetryWorkflow.__name__
+    resumed_workflow = ResumedTimeoutRetryWorkflow(
+        timeout=1.5,
+        serializer=JsonSerializer(allowed_types=[HumanResponseEvent, StartEvent]),
+    )
+    resumed = resumed_workflow.run(ctx=Context.from_dict(resumed_workflow, ctx_dict))
+    result = await asyncio.wait_for(resumed, timeout=1.5)
+    assert timed_out_before == 1
+    assert timed_out_after == 1
+    assert result == "timed_out_preserved"
+
+
+@pytest.mark.asyncio
 async def test_implicit_waiter_survives_retry() -> None:
     """A retry is the same invocation, a new attempt. After a step acquires its
     waiter response then fails once, the replay must re-acquire the same resolved
