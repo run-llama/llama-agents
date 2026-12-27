@@ -7,6 +7,7 @@ import functools
 import inspect
 import json
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import (
     Annotated,
@@ -165,7 +166,9 @@ def _get_resource_config_data(
 ) -> dict[str, Any]:
     # Resolve to absolute path for cache key to handle different working directories
     abs_path = str(Path(config_file).resolve())
-    return _get_resource_config_data_cached(abs_path, path_selector)
+    # Resource models and graph nodes can retain nested JSON values through
+    # Any fields. Keep their mutations out of the process-wide parse cache.
+    return deepcopy(_get_resource_config_data_cached(abs_path, path_selector))
 
 
 @functools.lru_cache(maxsize=128)

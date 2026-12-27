@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from unittest import mock
 
 import pytest
@@ -154,6 +154,29 @@ def test_resource_config_init(
     result = retval.call()
     assert isinstance(result, ChatMessages)
     assert result.messages == ["hello"]
+
+
+@pytest.mark.parametrize("selector", [None, "agent"])
+async def test_resource_config_isolates_nested_values_between_managers(
+    tmp_path: Path, selector: str | None
+) -> None:
+    class ModelConfig(BaseModel):
+        options: dict[str, Any]
+
+    path = tmp_path / "config.json"
+    config = {"options": {"tools": ["lookup"]}}
+    path.write_text(json.dumps({selector: config} if selector else config))
+    resource = ResourceConfig(str(path), path_selector=selector)
+    resource.set_type_annotation(ModelConfig)
+
+    manager = ResourceManager()
+    first = await manager.get(resource)
+    first.options["tools"].append("book")
+    assert await manager.get(resource) is first
+
+    second = await ResourceManager().get(resource)
+    assert second.options["tools"] == ["lookup"]
+    assert first.options["tools"] == ["lookup", "book"]
 
 
 def test_resource_config_path_selector(
