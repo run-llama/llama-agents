@@ -32,7 +32,7 @@ from typing_extensions import TypeVar
 from workflows.decorators import StepConfig
 from workflows.events import DictLikeModel
 
-from .serializers import BaseSerializer, JsonSerializer
+from .serializers import BaseSerializer, JsonSerializer, _is_component
 
 if TYPE_CHECKING:
     from workflows.workflow import Workflow
@@ -1483,7 +1483,7 @@ def _diffable_model(model: BaseModel, in_model: bool) -> bool:
     cls = type(model)
     if isinstance(model, (DictLikeModel, RootModel)):
         return False
-    if not in_model and hasattr(model, "class_name"):
+    if not in_model and _is_component(model):
         # Components use their own to_dict layout, so replace them whole.
         return False
     decorators = cls.__pydantic_decorators__

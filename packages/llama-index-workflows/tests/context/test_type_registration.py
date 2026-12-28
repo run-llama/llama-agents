@@ -158,6 +158,27 @@ def test_component_roundtrip_without_imports(forbid_imports: None) -> None:
     )
 
 
+def test_event_with_class_name_payload_round_trips(forbid_imports: None) -> None:
+    class Prediction(Event):
+        confidence: float
+
+    serializer = registered(Prediction)
+    event = Prediction(confidence=0.9)
+    event["class_name"] = "invoice"
+    restored = serializer.deserialize(serializer.serialize(event))
+    assert restored == event
+
+
+def test_pydantic_component_uses_its_dict_format(forbid_imports: None) -> None:
+    class ModelComponent(Component, BaseModel):
+        pass
+
+    serializer = registered(ModelComponent)
+    payload = serializer.serialize(ModelComponent())
+    assert json.loads(payload)["__is_component"] is True
+    assert isinstance(serializer.deserialize(payload), ModelComponent)
+
+
 @pytest.mark.parametrize("field", ["event", "optional_event", "event_type"])
 def test_nested_event_fields_require_event_types(
     field: str, forbid_imports: None
