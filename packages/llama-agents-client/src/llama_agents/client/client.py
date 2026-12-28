@@ -488,7 +488,8 @@ class WorkflowClient:
 
         Args:
             handler_id: ID of the handler running the workflow.
-            event: Event to send, as an ``Event`` instance or a dict.
+            event: An ``Event`` instance or a dict with the registered event type
+                and its fields, e.g. ``{"type": "ReplyEvent", "value": {"text": "Hi"}}``.
             step: Target a specific workflow step. When ``None``, the event
                 is broadcast to all waiting steps.
         """

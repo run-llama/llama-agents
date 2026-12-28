@@ -213,13 +213,10 @@ class EventEnvelope(BaseModel):
                     return _validate_event(event_class, event.value, decoder)
         except (TypeError, ValueError, ValidationError) as e:
             errors.append(f"Failed to deserialize event: {str(e)}")
-        errors = (
-            errors
-            if errors
-            else [
-                "Invalid client data. Must have a type or a qualified name, got {event}"
-            ]
-        )
+        if not errors:
+            raise EventValidationError(
+                "Event envelope requires 'type' or 'qualified_name'."
+            )
         raise EventValidationError(" ".join(errors))
 
 
