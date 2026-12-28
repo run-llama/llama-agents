@@ -347,3 +347,10 @@ def test_missing_type_and_qualified_name_raises() -> None:
     with pytest.raises(EventValidationError) as e:
         EventEnvelope.parse(client_data={"x": 1})
     assert "Failed to deserialize event" in str(e)
+
+
+def test_event_envelope_without_type_identifies_missing_fields() -> None:
+    with pytest.raises(EventValidationError) as exc_info:
+        EventEnvelope.parse(client_data={"value": {"x": 1}})
+
+    assert str(exc_info.value) == "Event envelope requires 'type' or 'qualified_name'."
