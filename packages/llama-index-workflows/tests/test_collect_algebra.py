@@ -69,7 +69,7 @@ def test_at_least_is_not_exported() -> None:
     assert not hasattr(workflows, export_name)
 
 
-@pytest.mark.parametrize("bad", [0, -1, 1.5, "2"])
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "2", True, False])
 def test_take_rejects_bad_n(bad: Any) -> None:
     with pytest.raises(ValueError):
         Take(bad)

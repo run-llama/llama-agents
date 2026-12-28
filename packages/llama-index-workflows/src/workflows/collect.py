@@ -72,7 +72,7 @@ class Take(Cardinality):
     n: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.n, int) or self.n < 1:
+        if isinstance(self.n, bool) or not isinstance(self.n, int) or self.n < 1:
             raise ValueError("Take(n) requires an integer n >= 1")
 
 
