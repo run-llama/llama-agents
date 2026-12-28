@@ -190,6 +190,18 @@ async def test_nested_model_values_in_dict_state_use_serialize_value_form() -> N
     assert op["value"] == JsonSerializer().serialize_value(Message(text="new"))
 
 
+def test_class_name_is_a_regular_checkpoint_field() -> None:
+    class Prediction(BaseModel):
+        class_name: str
+
+    serializer = JsonSerializer(allowed_types=[Prediction])
+    base = StateCheckpoint(Prediction(class_name="invoice"), serializer)
+    current = StateCheckpoint(Prediction(class_name="receipt"), serializer)
+    (op,) = assert_patch_round_trips(base, current)
+    assert op["path"] == "/state_data/value/class_name"
+    assert decode_state(current.to_dict()["state_data"], serializer) == current.state
+
+
 class Counters(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     items: list[int] = Field(default_factory=list)

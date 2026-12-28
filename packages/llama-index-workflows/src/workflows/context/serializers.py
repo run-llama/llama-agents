@@ -25,6 +25,15 @@ _active_serializer: contextvars.ContextVar[JsonSerializer | None] = (
 _framework_types: dict[str, type[Any]] = {}
 
 
+def _is_component(value: Any) -> bool:
+    # Events also expose to_dict and may carry class_name as ordinary payload.
+    return (
+        hasattr(value, "class_name")
+        and callable(getattr(value, "to_dict", None))
+        and callable(getattr(type(value), "from_dict", None))
+    )
+
+
 def _register_framework_types(*classes: type[Any]) -> None:
     """Register framework-owned types that persisted values require."""
     for cls in classes:
@@ -76,8 +85,8 @@ class JsonSerializer(BaseSerializer):
     Behavior:
     - Pydantic models are encoded as JSON with their qualified class name so they
       can be faithfully reconstructed.
-    - LlamaIndex components (objects exposing `class_name` and `to_dict`) are
-      serialized to their dict form alongside the qualified class name.
+    - LlamaIndex components exposing `class_name`, `to_dict` and `from_dict`
+      are serialized to their dict form alongside the qualified class name.
     - Dicts and lists are handled recursively.
 
     ``allowed_types`` controls which class names can be reconstructed. Class
@@ -207,8 +216,7 @@ class JsonSerializer(BaseSerializer):
         Returns:
             Any: The serialized value. A dict, list, string, number, or boolean.
         """
-        # This has something to do with BaseComponent from llama_index.core. Is it still needed?
-        if hasattr(value, "class_name"):
+        if _is_component(value):
             retval = {
                 "__is_component": True,
                 "value": value.to_dict(),
