@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 LlamaIndex Inc.
+
 from __future__ import annotations
 
 import hashlib
@@ -210,8 +213,8 @@ def get_workflow_representation(workflow: Workflow | type[Workflow]) -> Workflow
     # Track which resources have had their dependencies expanded
     expanded_resources: set[int] = set()
     expanding_resources: set[int] = set()
-    # Track resource dependency edges to avoid duplicates
-    resource_edge_keys: set[tuple[str, str, str | None]] = set()
+    # Multiple steps can share the same resource dependency or external interaction.
+    shared_edge_keys: set[tuple[str, str, str | None]] = set()
 
     def _ensure_resource_config_node(
         resource_config: _ResourceConfig,
@@ -247,16 +250,12 @@ def get_workflow_representation(workflow: Workflow | type[Workflow]) -> Workflow
         added_resource_nodes[resource_id] = node
         return node
 
-    def _track_resource_edge(
-        source: str,
-        target: str,
-        label: str | None,
-    ) -> None:
-        key = (source, target, label)
-        if key in resource_edge_keys:
+    def _add_shared_edge(edge: WorkflowGraphEdge) -> None:
+        key = (edge.source, edge.target, edge.label)
+        if key in shared_edge_keys:
             return
-        resource_edge_keys.add(key)
-        edges.append(WorkflowGraphEdge(source=source, target=target, label=label))
+        shared_edge_keys.add(key)
+        edges.append(edge)
 
     def _ensure_descriptor_node(
         descriptor: ResourceDescriptor,
@@ -279,7 +278,11 @@ def get_workflow_representation(workflow: Workflow | type[Workflow]) -> Workflow
             expanding_resources.add(resource_id)
             for dep_name, dep_descriptor, dep_type in descriptor.get_dependencies():
                 dep_node = _ensure_descriptor_node(dep_descriptor, dep_type, dep_name)
-                _track_resource_edge(source=node.id, target=dep_node.id, label=dep_name)
+                _add_shared_edge(
+                    WorkflowGraphEdge(
+                        source=node.id, target=dep_node.id, label=dep_name
+                    )
+                )
             expanding_resources.remove(resource_id)
             expanded_resources.add(resource_id)
             return node
@@ -385,7 +388,7 @@ def get_workflow_representation(workflow: Workflow | type[Workflow]) -> Workflow
 
             if is_subclass(return_type, InputRequiredEvent):
                 return_type_name = _get_type_name(return_type) or "UnknownType"
-                edges.append(
+                _add_shared_edge(
                     WorkflowGraphEdge(source=return_type_name, target="external_step")
                 )
 
@@ -425,7 +428,9 @@ def get_workflow_representation(workflow: Workflow | type[Workflow]) -> Workflow
                 edges.append(WorkflowGraphEdge(source=ev_name, target=step_name))
 
             if is_subclass(ev, HumanResponseEvent) and "external_step" in added_nodes:
-                edges.append(WorkflowGraphEdge(source="external_step", target=ev_name))
+                _add_shared_edge(
+                    WorkflowGraphEdge(source="external_step", target=ev_name)
+                )
 
         # Edges from steps to resources (with variable name as label)
         for resource_def in step_config.resources:
