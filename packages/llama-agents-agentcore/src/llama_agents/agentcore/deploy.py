@@ -236,11 +236,9 @@ class AgentCoreDeployer:
             payload=json.dumps(payload).encode(),
         )
 
-        chunks: list[str] = []
-        for chunk in response.get("response", []):
-            chunks.append(chunk.decode("utf-8"))
-
-        return json.loads("".join(chunks))
+        # AgentCore can split a UTF-8 character across response chunks.
+        body = b"".join(response.get("response", []))
+        return json.loads(body.decode("utf-8"))
 
     def destroy(
         self,
