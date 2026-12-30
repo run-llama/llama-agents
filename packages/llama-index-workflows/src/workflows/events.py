@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import builtins
 from _collections_abc import dict_items, dict_keys, dict_values
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, Iterator
 
 from pydantic import (
     BaseModel,
@@ -25,6 +27,10 @@ from workflows.context.serializers import (
     _register_framework_types,
 )
 from workflows.context.utils import import_module_from_qualified_name
+
+_excluded_dynamic_data: ContextVar[object | None] = ContextVar(
+    "excluded_dynamic_data", default=None
+)
 
 
 class DictLikeModel(BaseModel):
@@ -123,9 +129,26 @@ class DictLikeModel(BaseModel):
     def custom_model_dump(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         # include _data in serialization
-        if self._data:
+        if self._data and _excluded_dynamic_data.get() is not self:
             data["_data"] = self._data
         return data
+
+    @contextmanager
+    def _without_dynamic_data(self) -> Iterator[None]:
+        """Omit dynamic data from a dump without changing what computed fields read."""
+        token = _excluded_dynamic_data.set(self)
+        try:
+            yield
+        finally:
+            _excluded_dynamic_data.reset(token)
+
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        if _excluded_dynamic_data.get() is self:
+            private = dict(state.get("__pydantic_private__") or {})
+            private["_data"] = {}
+            state["__pydantic_private__"] = private
+        return state
 
 
 class Event(DictLikeModel):
