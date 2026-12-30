@@ -39,6 +39,7 @@ from .._keyed_lock import KeyedLock
 from .._store.abstract_workflow_store import (
     AbstractWorkflowStore,
     HandlerQuery,
+    is_terminal_status,
 )
 from .persistence_runtime import TickPersistenceDecorator
 
@@ -101,7 +102,9 @@ class IdleReleaseExternalRunAdapter(BaseExternalRunAdapterDecorator):
     async def send_event(self, tick: WorkflowTick) -> None:
         async with self._runtime._reload_lock(self.run_id):
             if self.run_id not in self._runtime._active_run_ids:
-                await self._runtime._ensure_active_run_locked(self.run_id)
+                if not await self._runtime._ensure_active_run_locked(self.run_id):
+                    # Recovery found no live run to receive this queued event.
+                    return
             else:
                 await self._runtime._store.update_handler_status(
                     run_id=self.run_id,
@@ -114,7 +117,7 @@ class IdleReleaseDecorator(BaseRuntimeDecorator):
     """Runtime decorator for idle detection, memory release, and reload-on-demand.
 
     Must wrap a TickPersistenceDecorator (or compatible runtime) to access
-    context_from_ticks for reloading released handlers.
+    resume_workflow for reloading released handlers.
     """
 
     def __init__(
@@ -200,27 +203,31 @@ class IdleReleaseDecorator(BaseRuntimeDecorator):
         else:
             raise ValueError(f"Inner adapter {inner_adapter} does not support abort")
 
-    async def _ensure_active_run(self, run_id: str) -> None:
+    async def _ensure_active_run(self, run_id: str) -> bool:
         if run_id in self._active_run_ids:
-            return
+            return True
         async with self._reload_lock(run_id):
-            await self._ensure_active_run_locked(run_id)
+            return await self._ensure_active_run_locked(run_id)
 
-    async def _ensure_active_run_locked(self, run_id: str) -> None:
+    async def _ensure_active_run_locked(self, run_id: str) -> bool:
         if run_id in self._active_run_ids:
-            return
+            return True
         handlers = await self._store.query(HandlerQuery(run_id_in=[run_id]))
         if len(handlers) != 1:
             raise ValueError(
                 f"Expected 1 handler for run {run_id}, got {len(handlers)}"
             )
         handler = handlers[0]
+        # A previous sender may have finalized the row while we waited.
+        if is_terminal_status(handler.status):
+            return False
         workflow = self._persistence.get_tracked_workflow(handler.workflow_name)
         if workflow is None:
             raise ValueError(f"Workflow {handler.workflow_name} not found")
-        replayed = await self._persistence.context_from_ticks(workflow, run_id)
-        context = replayed.context if replayed is not None else None
-        workflow.run(ctx=context, run_id=run_id)
+        if not await self._persistence.resume_workflow(
+            workflow, run_id, fail_if_missing=handler.idle_since is not None
+        ):
+            return False
         self._active_run_ids.add(run_id)
         await self._store.update_handler_status(
             run_id=run_id,
@@ -229,6 +236,7 @@ class IdleReleaseDecorator(BaseRuntimeDecorator):
         logger.info(
             f"Reloaded workflow [handler_id={handler.handler_id}, run_id={run_id}] from persistence"
         )
+        return True
 
     @override
     async def destroy(self) -> None:
