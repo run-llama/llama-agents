@@ -1516,6 +1516,8 @@ def _resolve_waiters(
     for step_id, step_config in state.config.steps.items():
         wait_conditions = state.workers[step_id].collected_waiters
         for wait_condition in wait_conditions:
+            if wait_condition.resolved_event is not None:
+                continue
             is_match = event_matches(
                 tick.event,
                 wait_condition.waiting_for_event,
