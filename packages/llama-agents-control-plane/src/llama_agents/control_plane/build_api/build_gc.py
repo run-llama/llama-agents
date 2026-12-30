@@ -25,15 +25,15 @@ _GC_DELETE_CONCURRENCY = 10
 
 async def _get_referenced_build_ids_from_replicasets(
     deployment_id: str,
-) -> set[str]:
-    """Return build IDs referenced by ReplicaSets in the deployment's revision history."""
+) -> set[str] | None:
+    """Return build IDs referenced by ReplicaSets in the deployment's revision history, or None on failure."""
     build_ids: set[str] = set()
 
     try:
         rs_list = await k8s_client.list_replicasets_for_deployment(deployment_id)
     except Exception:
         logger.warning("Failed to list ReplicaSets for %s, skipping GC", deployment_id)
-        return build_ids
+        return None
 
     for rs in rs_list:
         if not rs.spec or not rs.spec.template or not rs.spec.template.spec:
@@ -67,6 +67,8 @@ async def gc_build_artifacts(
     referenced_build_ids = await _get_referenced_build_ids_from_replicasets(
         deployment_id
     )
+    if referenced_build_ids is None:
+        return 0
     if keep_build_ids:
         referenced_build_ids |= keep_build_ids
     artifacts = await storage.list_artifacts(deployment_id)
