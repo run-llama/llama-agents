@@ -244,6 +244,53 @@ class TickPersistenceDecorator(BaseRuntimeDecorator):
         )
         return ReplayedContext(context=context, exit_command=exit_command)
 
+    async def resume_workflow(
+        self, workflow: Workflow, run_id: str, *, fail_if_missing: bool
+    ) -> bool:
+        """Resume only live state, returning whether a run was started.
+
+        Startup and idle reload can both find a running row whose final tick
+        was persisted before the status write. Recover that outcome instead
+        of running the workflow again.
+        """
+        replayed = await self.context_from_ticks(workflow, run_id)
+        if replayed is None:
+            # A fresh start would rebuild the StartEvent from empty kwargs.
+            # A non-idle handler may still be writing its first tick.
+            logger.warning(
+                "No replayable state for run %s (workflow %s); %s",
+                run_id,
+                workflow.workflow_name,
+                "marking as failed" if fail_if_missing else "skipping reload",
+            )
+            if fail_if_missing:
+                await self._store.update_handler_status(
+                    run_id,
+                    status="failed",
+                    error="handler crashed before persisting any state; cannot resume",
+                    idle_since=None,
+                )
+            return False
+
+        if replayed.exit_command is not None:
+            outcome = handler_status_from_exit_command(replayed.exit_command)
+            if outcome is not None:
+                status, result, error = outcome
+                logger.warning(
+                    "Replay for run %s (workflow %s) terminated as %s; "
+                    "finalizing without resume",
+                    run_id,
+                    workflow.workflow_name,
+                    status,
+                )
+                await self._store.update_handler_status(
+                    run_id, status=status, result=result, error=error, idle_since=None
+                )
+                return False
+
+        workflow.run(ctx=replayed.context, run_id=run_id)
+        return True
+
     def _get_legacy_ctx(self, run_id: str) -> dict[str, Any] | None:
         legacy_store = as_legacy_context_store(self._store)
         if legacy_store is None:
@@ -359,49 +406,7 @@ class PersistenceDecorator(TickPersistenceDecorator):
             if run_id in self._active_run_ids:
                 continue
             try:
-                replayed = await self.context_from_ticks(workflow, run_id)
-
-                if replayed is None:
-                    # A fresh-start attempt here would build a StartEvent from
-                    # empty kwargs and loop on every boot for workflows with
-                    # required fields. Mark failed so the handler stops being
-                    # picked up by the next resume query.
-                    logger.warning(
-                        "No replayable state for handler %s (workflow %s); "
-                        "marking as failed",
-                        persistent.handler_id,
-                        persistent.workflow_name,
-                    )
-                    await self._store.update_handler_status(
-                        run_id,
-                        status="failed",
-                        error="handler crashed before persisting any state; cannot resume",
-                    )
-                    continue
-
-                finalize = (
-                    handler_status_from_exit_command(replayed.exit_command)
-                    if replayed.exit_command is not None
-                    else None
-                )
-                if finalize is not None:
-                    status, result, error = finalize
-                    logger.warning(
-                        "Replay for handler %s (workflow %s) terminated as %s; "
-                        "finalizing without resume",
-                        persistent.handler_id,
-                        persistent.workflow_name,
-                        status,
-                    )
-                    await self._store.update_handler_status(
-                        run_id,
-                        status=status,
-                        result=result,
-                        error=error,
-                    )
-                    continue
-
-                workflow.run(ctx=replayed.context, run_id=run_id)
+                await self.resume_workflow(workflow, run_id, fail_if_missing=True)
             except Exception as e:
                 logger.error(
                     f"Failed to resume handler {persistent.handler_id} for workflow {persistent.workflow_name}: {e}"

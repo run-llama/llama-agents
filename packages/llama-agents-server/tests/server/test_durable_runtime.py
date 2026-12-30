@@ -26,13 +26,14 @@ from llama_agents.server._runtime.persistence_runtime import (
     handler_status_from_exit_command,
 )
 from server_test_fixtures import (  # type: ignore[import]
+    SimpleTestWorkflow,
+    wait_for_passing,
+)
+from server_test_fixtures import (
     get_idle_release as _get_idle_release,
 )
 from server_test_fixtures import (
     get_persistence as _get_persistence,
-)
-from server_test_fixtures import (
-    wait_for_passing,
 )
 from workflows import Context, Workflow, step
 from workflows.context.serializers import JsonSerializer
@@ -52,6 +53,7 @@ from workflows.runtime.types.commands import (
 )
 from workflows.runtime.types.internal_state import BrokerState, EventAttempt
 from workflows.runtime.types.step_id import StepId
+from workflows.runtime.types.ticks import TickAddEvent, TickCancelRun, TickTimeout
 
 
 class WaitableExternalEvent(HumanResponseEvent):
@@ -291,6 +293,130 @@ class FailingResumeWorkflow(Workflow):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "workflow_cls, status",
+    [(SimpleTestWorkflow, "completed"), (FailingResumeWorkflow, "failed")],
+)
+async def test_idle_reload_finalizes_terminal_ticks_after_restart(
+    sqlite_store: SqliteWorkflowStore, workflow_cls: type[Workflow], status: str
+) -> None:
+    """A crash after the last tick can leave the handler row idle and running."""
+    server = WorkflowServer(workflow_store=sqlite_store, idle_timeout=0.01)
+    server.add_workflow("test", workflow_cls())
+    async with server.contextmanager():
+        workflow = server._service._runtime.get_workflow("test")
+        assert workflow is not None
+        await server._service.start_workflow(workflow, "stale")
+        handler = await wait_handler_status(sqlite_store, "stale", status)
+
+    run_id = handler.run_id
+    assert run_id is not None
+    handler.status = "running"
+    handler.completed_at = None
+    handler.result = None
+    handler.error = None
+    handler.idle_since = datetime.now(timezone.utc)
+    await sqlite_store.update(handler)
+
+    restarted = WorkflowServer(workflow_store=sqlite_store, idle_timeout=0.01)
+    restarted.add_workflow("test", workflow_cls())
+    async with restarted.contextmanager():
+        release = _get_idle_release(restarted)
+        adapter = release.get_external_adapter(run_id)
+        # Both sends can have resolved the running handler before recovery.
+        await asyncio.gather(
+            adapter.send_event(TickCancelRun()),
+            adapter.send_event(TickCancelRun()),
+        )
+        assert run_id not in release._active_run_ids
+        recovered = await wait_handler_status(sqlite_store, "stale", status)
+        assert recovered.idle_since is None
+        assert recovered.completed_at is not None
+        if status == "completed":
+            assert recovered.result is not None
+            assert recovered.result.result == "processed: default"
+        else:
+            assert recovered.error and "Resume failed intentionally" in recovered.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "halt",
+    [
+        TickCancelRun(),
+        TickTimeout(timeout=10),
+        pytest.param(None, id="already-cancelled"),
+    ],
+)
+async def test_idle_reload_recovers_halt_before_delivering_event(
+    memory_store: MemoryWorkflowStore,
+    waiting_workflow: WaitingWorkflow,
+    halt: TickCancelRun | TickTimeout | None,
+) -> None:
+    server = WorkflowServer(workflow_store=memory_store, idle_timeout=0.01)
+    server.add_workflow("test", waiting_workflow)
+    async with server.contextmanager():
+        release = _get_idle_release(server)
+        data = await server._service.start_workflow(waiting_workflow, "halted")
+        run_id = data.run_id
+        assert run_id is not None
+        await wait_handler_idle_and_released(memory_store, "halted", release, run_id)
+        if halt is None:
+            # Another sender cancelled after this event was queued. The row
+            # wins even when the tick log would still allow a resume.
+            await memory_store.update_handler_status(
+                run_id, status="cancelled", idle_since=None
+            )
+        else:
+            await memory_store.append_tick(
+                run_id, {"serialized_tick": JsonSerializer().serialize(halt)}
+            )
+        await release.get_external_adapter(run_id).send_event(
+            TickAddEvent(event=WaitableExternalEvent(response="late"))
+        )
+        assert run_id not in release._active_run_ids
+        expected = "failed" if isinstance(halt, TickTimeout) else "cancelled"
+        recovered = await wait_handler_status(memory_store, "halted", expected)
+        assert recovered.idle_since is None
+        assert recovered.result is None
+        if isinstance(halt, TickTimeout):
+            assert recovered.error and "timed out" in recovered.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle", [True, False])
+async def test_idle_reload_without_state_does_not_start_a_new_run(
+    memory_store: MemoryWorkflowStore, simple_test_workflow: Workflow, idle: bool
+) -> None:
+    server = WorkflowServer(workflow_store=memory_store, idle_timeout=0.01)
+    server.add_workflow("test", simple_test_workflow)
+    await memory_store.update(
+        PersistentHandler(
+            handler_id="empty",
+            workflow_name="test",
+            run_id="empty-run",
+            status="running",
+            started_at=datetime.now(timezone.utc),
+            idle_since=datetime.now(timezone.utc) if idle else None,
+        )
+    )
+    async with server.contextmanager():
+        release = _get_idle_release(server)
+        await release.get_external_adapter("empty-run").send_event(TickCancelRun())
+        assert "empty-run" not in release._active_run_ids
+        recovered = await wait_handler_status(
+            memory_store, "empty", "failed" if idle else "running"
+        )
+        if idle:
+            assert recovered.error and "cannot resume" in recovered.error
+        else:
+            # The row can exist before the first tick of a fresh start.
+            assert recovered.error is None
+        assert recovered.idle_since is None
+        assert not await memory_store.get_ticks("empty-run")
+
+
+@pytest.mark.asyncio
 async def test_on_server_start_marks_no_ticks_handler_as_failed(
     memory_store: MemoryWorkflowStore, simple_test_workflow: Workflow
 ) -> None:
@@ -362,8 +488,6 @@ async def test_on_server_start_finalizes_terminal_replay_as_completed(
     memory_store: MemoryWorkflowStore,
 ) -> None:
     """A handler whose ticks replay to a terminal StopEvent is marked completed."""
-    from server_test_fixtures import SimpleTestWorkflow  # type: ignore[import]
-
     handler_id = "terminal-replay-1"
 
     # Phase 1: run the workflow to completion so ticks are persisted.
