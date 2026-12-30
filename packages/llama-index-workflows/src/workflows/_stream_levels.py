@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from workflows._catch_error import _collect_catch_error_handlers
 from workflows._event_matching import step_accepts_type
 from workflows.decorators import StepConfig
 from workflows.events import Event
@@ -42,11 +43,27 @@ def same_level_types(
     walk directly: their members are absorbed at this level, and their outputs
     surface one level up (handled by the caller's collapse).
     """
+    _, handler_for_step = _collect_catch_error_handlers(steps)
     collects: dict[str, tuple[Any, ...]] = {
         name: cfg.collection_param[1]
         for name, cfg in steps.items()
         if cfg.collection_param is not None
     }
+
+    def step_outputs(name: str, guard: frozenset[str]) -> set[type[Event]]:
+        # A failure routes only to the matching handler, which runs at the
+        # failing step's level and can itself open a child stream.
+        out: set[type[Event]] = set()
+        for target in (name, handler_for_step.get(name)):
+            if target is None:
+                continue
+            cfg = steps[target]
+            if cfg.is_fan_out:
+                if target not in guard:
+                    out |= collapsed_outputs(target, guard | {target})
+            else:
+                out.update(event_types(cfg.return_types))
+        return out
 
     def collapsed_outputs(producer: str, guard: frozenset[str]) -> set[type[Event]]:
         """Types a fan-out execution surfaces at the level that triggered it.
@@ -57,7 +74,7 @@ def same_level_types(
         its contribution collapses recursively instead of injecting its raw
         member types at this level.
         """
-        child = walk(steps[producer].return_types, guard | {producer})
+        child = walk(steps[producer].return_types, guard)
         out: set[type[Event]] = set()
         for collect_name, collect_event_types in collects.items():
             collect_cfg = steps[collect_name]
@@ -70,11 +87,7 @@ def same_level_types(
                 for produced in child
             ):
                 continue
-            if collect_cfg.is_fan_out:
-                if collect_name not in guard:
-                    out |= collapsed_outputs(collect_name, guard | {collect_name})
-            else:
-                out |= set(event_types(collect_cfg.return_types))
+            out |= step_outputs(collect_name, guard)
         return out
 
     def walk(seeds: Iterable[Any], guard: frozenset[str]) -> set[type[Event]]:
@@ -94,12 +107,7 @@ def same_level_types(
                     continue
                 if cfg.collection_param is not None:
                     continue
-                if cfg.is_fan_out:
-                    if name in guard:
-                        continue
-                    frontier.extend(collapsed_outputs(name, guard))
-                    continue
-                frontier.extend(event_types(cfg.return_types))
+                frontier.extend(step_outputs(name, guard))
         return seen
 
     return walk(seed_types, guard)
