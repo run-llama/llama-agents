@@ -309,3 +309,25 @@ async def test_partial_delete_failure_does_not_abort_remaining(now: datetime) ->
 
     assert count == 2
     assert sorted(bid for _, bid in deleted) == ["build-good-1", "build-good-2"]
+
+
+@pytest.mark.asyncio
+async def test_skips_gc_when_list_replicasets_fails(
+    patched_gc: tuple[FakeStorage, AsyncMock], now: datetime
+) -> None:
+    """When listing ReplicaSets fails, GC must skip deletion rather than
+    treating the failure as zero referenced builds."""
+    storage, mock_list = patched_gc
+    aged_artifact = _artifact("app", "build-old", age_seconds=2 * 60 * 60, now=now)
+    storage.artifacts = [aged_artifact]
+    mock_list.side_effect = RuntimeError("k8s API unavailable")
+
+    with patch.object(
+        storage, "list_artifacts", wraps=storage.list_artifacts
+    ) as spy_list:
+        deleted = await build_gc.gc_build_artifacts("app", now=now)
+
+    assert deleted == 0
+    assert storage.deleted == []
+    assert storage.artifacts == [aged_artifact]
+    spy_list.assert_not_called()
