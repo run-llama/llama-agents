@@ -207,18 +207,29 @@ SerializableOptionalEvent = Annotated[
 def _serialize_exception(exc: Exception) -> dict[str, Any]:
     exc_type = type(exc)
     qualified_name = f"{exc_type.__module__}.{exc_type.__qualname__}"
-    return {
+    record = {
         "exception_type": qualified_name,
         "exception_message": str(exc),
     }
+    # KeyError displays repr(key). Reusing that display text as the key
+    # adds another layer of quoting on every checkpoint reload.
+    if exc_type is KeyError and len(exc.args) == 1 and type(exc.args[0]) is str:
+        key = exc.args[0]
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError:
+            # A surrogate-escaped filename can only be stored as display text.
+            return record
+        record["key_error_key"] = key
+    return record
 
 
 class UnreconstructedException(Exception):
     """Stand-in for an exception that could not be faithfully rebuilt after a
     serialization boundary.
 
-    Reconstructing a persisted exception only ever has its type name and message
-    to work with. When the original type cannot be imported, is disallowed by the
+    Most exceptions are persisted by type name and message alone.
+    When the original type cannot be imported, is disallowed by the
     serializer's allowlist, or rejects a single-argument ``cls(message)`` call,
     this type is returned instead so the reload never crashes. The original
     qualified type name is kept on ``original_type`` as a diagnostic breadcrumb.
@@ -265,6 +276,10 @@ def _deserialize_exception(data: Any) -> Exception:
         # so anything that is not an Exception subclass is skipped.
         if not (isinstance(exc_cls, type) and issubclass(exc_cls, Exception)):
             return UnreconstructedException(exc_message, original_type=exc_type)
+        if exc_cls is KeyError:
+            key = data.get("key_error_key")
+            if isinstance(key, str) and repr(key) == exc_message:
+                return KeyError(key)
         return exc_cls(exc_message)
     except Exception:
         return UnreconstructedException(exc_message, original_type=exc_type)

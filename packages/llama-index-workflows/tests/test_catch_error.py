@@ -14,6 +14,7 @@ from workflows import (
     catch_error,
     step,
 )
+from workflows.context.context_types import SerializedContext
 from workflows.context.serializers import JsonSerializer
 from workflows.errors import (
     ContextStateError,
@@ -111,7 +112,8 @@ def test_retry_info_outside_step_raises() -> None:
         ctx.retry_info()
 
 
-def test_last_exception_serialization_roundtrip() -> None:
+@pytest.mark.parametrize("exception", [ValueError("boom"), KeyError("tool")])
+def test_last_exception_serialization_roundtrip(exception: Exception) -> None:
     class Flow(Workflow):
         @step
         async def a(self, ev: StartEvent) -> StopEvent:
@@ -124,15 +126,16 @@ def test_last_exception_serialization_roundtrip() -> None:
             event=StartEvent(),
             attempts=1,
             first_attempt_at=100.0,
-            last_exception=ValueError("boom"),
+            last_exception=exception,
             last_failed_at=123.456,
         )
     )
     serialized = state.to_serialized(JsonSerializer())
-    restored = BrokerState.from_serialized(serialized, wf, JsonSerializer())
+    snapshot = SerializedContext.model_validate_json(serialized.model_dump_json())
+    restored = BrokerState.from_serialized(snapshot, wf, JsonSerializer())
     restored_attempt = restored.workers[StepId.root("a")].queue[0]
-    assert isinstance(restored_attempt.last_exception, ValueError)
-    assert str(restored_attempt.last_exception) == "boom"
+    assert type(restored_attempt.last_exception) is type(exception)
+    assert str(restored_attempt.last_exception) == str(exception)
     assert restored_attempt.last_failed_at == 123.456
 
 

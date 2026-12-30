@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 LlamaIndex Inc.
 
+from __future__ import annotations
+
 import json
 from http.client import HTTPException
 from typing import Any, cast
@@ -346,6 +348,47 @@ def test_message_only_exception_roundtrips_by_type() -> None:
     restored = _roundtrip(_failed_event(HTTPException("Connection refused")))
     assert type(restored.exception) is HTTPException
     assert str(restored.exception) == "Connection refused"
+
+
+@pytest.mark.parametrize("key", ["tool", "", '工具\'s "name"\n'])
+def test_key_error_retains_missing_key_across_reloads(key: str) -> None:
+    event = _failed_event(KeyError(key))
+    assert event.model_dump()["exception"]["exception_message"] == repr(key)
+    serializer = JsonSerializer(allowed_types=[WorkflowFailedEvent])
+    for _ in range(2):
+        event = _roundtrip(event, serializer)
+        assert type(event.exception) is KeyError
+        assert event.exception.args == (key,)
+        assert str(event.exception) == repr(key)
+
+
+@pytest.mark.parametrize("key", [42, "\udcff"])
+def test_key_error_keeps_message_only_format_for_non_string_or_invalid_utf8_keys(
+    key: object,
+) -> None:
+    payload = json.loads(_failed_event(KeyError(key)).model_dump_json())
+    assert payload["exception"] == {
+        "exception_type": "builtins.KeyError",
+        "exception_message": repr(key),
+    }
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"key_error_key": "other"}, {"key_error_key": 1}]
+)
+def test_key_error_falls_back_to_message(extra: dict[str, Any]) -> None:
+    event = WorkflowFailedEvent.model_validate(
+        {
+            "step_name": "lookup",
+            "exception": {
+                "exception_type": "builtins.KeyError",
+                "exception_message": "'tool'",
+                **extra,
+            },
+        }
+    )
+    assert type(event.exception) is KeyError
+    assert event.exception.args == ("'tool'",)
 
 
 def test_multi_arg_ctor_exception_degrades_to_breadcrumb() -> None:
