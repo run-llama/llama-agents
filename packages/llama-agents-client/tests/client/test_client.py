@@ -938,3 +938,64 @@ async def test_cancel_handler_purge_query_param_wire_format() -> None:
 
     await wf_client.cancel_handler("h", purge=False)
     assert captured["purge"] == "false"
+
+
+class _InterruptedEventBody(httpx.AsyncByteStream):
+    def __init__(self, payload: bytes = b": heartbeat\n\n") -> None:
+        self.payload = payload
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.payload
+        raise httpx.ReadError("event stream interrupted")
+
+
+@pytest.mark.parametrize("budget", [0, 1, 2])
+async def test_reconnect_budget_expires_without_event_progress(budget: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert len(requests) <= budget + 1, "Reconnect budget was exceeded"
+        return httpx.Response(200, stream=_InterruptedEventBody())
+
+    async with _mock_client(handler) as http:
+        client = WorkflowClient(httpx_client=http)
+        with pytest.raises(ConnectionError, match=f"after {budget} attempts"):
+            async for _ in client.get_workflow_events(
+                "h", max_reconnect_attempts=budget
+            ):
+                pytest.fail("No workflow event was sent")
+
+    assert len(requests) == budget + 1
+    assert all(request.url.params["after_sequence"] == "-1" for request in requests)
+
+
+async def test_reconnect_budget_resets_after_an_event_is_received() -> None:
+    requests: list[httpx.Request] = []
+    event = _envelope("progress")
+    payload = f"id: 7\ndata: {event.model_dump_json()}\n\n".encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 4:
+            return httpx.Response(204)
+        assert len(requests) < 4, "Unexpected reconnect"
+        return httpx.Response(
+            200,
+            stream=_InterruptedEventBody(payload)
+            if len(requests) == 2
+            else _InterruptedEventBody(),
+        )
+
+    async with _mock_client(handler) as http:
+        client = WorkflowClient(httpx_client=http)
+        stream = client.get_workflow_events("h", max_reconnect_attempts=2)
+        assert [item async for item in stream] == [event]
+        assert stream.last_sequence == 7
+
+    assert [request.url.params["after_sequence"] for request in requests] == [
+        "-1",
+        "-1",
+        "7",
+        "7",
+    ]

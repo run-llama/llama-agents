@@ -423,9 +423,6 @@ class WorkflowClient:
 
                                 _raise_for_status_with_body(response)
 
-                                # Reset attempts on successful connection
-                                attempts = 0
-
                                 # Parse SSE stream: "id: N\ndata: {...}\n\n"
                                 current_id: str | None = None
                                 async for line in response.aiter_lines():
@@ -451,6 +448,7 @@ class WorkflowClient:
                                                 event=event,
                                             )
                                         )
+                                        attempts = 0
                                         current_id = None
 
                             # Stream ended normally (server closed connection)
