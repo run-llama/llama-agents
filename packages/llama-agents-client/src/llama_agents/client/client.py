@@ -421,7 +421,7 @@ class WorkflowClient:
                                     await queue.put(_QueuedDone())
                                     return
 
-                                _raise_for_status_with_body(response)
+                                response.raise_for_status()
 
                                 # Reset attempts on successful connection
                                 attempts = 0
