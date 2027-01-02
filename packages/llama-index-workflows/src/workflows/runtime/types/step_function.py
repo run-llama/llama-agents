@@ -96,6 +96,21 @@ def _emit_output_event(event: BaseEvent) -> None:
         pass
 
 
+def _emit_step_output(result: object, *, is_fan_out: bool) -> None:
+    if isinstance(result, Event):
+        output = summarize_event(result)
+    elif is_fan_out and isinstance(result, list):
+        # Runtime validation happens after the span closes. Don't report bad returns.
+        if not all(isinstance(item, Event) for item in result):
+            return
+        # Keep one bounded summary on the producing span, even for an empty stream.
+        count = len(result)
+        output = "[1 event]" if count == 1 else f"[{count} events]"
+    else:
+        return
+    _emit_output_event(WorkflowStepOutputEvent(output=output))
+
+
 def _run_with_tags(tags: dict[str, Any], func: Callable[[], Any]) -> Any:
     """Run a callable inside an instrument_tags context (for sync/executor use)."""
     with instrument_tags(tags):
@@ -231,12 +246,7 @@ def as_step_worker_function(
                     nonlocal captured_waiting, captured_cancelled
                     try:
                         step_result = await call_func(*args, **kwargs)
-                        if step_result is not None and isinstance(step_result, Event):
-                            _emit_output_event(
-                                WorkflowStepOutputEvent(
-                                    output=summarize_event(step_result)
-                                )
-                            )
+                        _emit_step_output(step_result, is_fan_out=config.is_fan_out)
                         return step_result
                     except WaitingForEvent as e:
                         captured_waiting = e
@@ -252,10 +262,7 @@ def as_step_worker_function(
                 @functools.wraps(call_func)
                 def span_safe_sync_call(*args: Any, **kwargs: Any) -> Any:
                     step_result = call_func(*args, **kwargs)
-                    if step_result is not None and isinstance(step_result, Event):
-                        _emit_output_event(
-                            WorkflowStepOutputEvent(output=summarize_event(step_result))
-                        )
+                    _emit_step_output(step_result, is_fan_out=config.is_fan_out)
                     return step_result
 
                 span_target = span_safe_sync_call

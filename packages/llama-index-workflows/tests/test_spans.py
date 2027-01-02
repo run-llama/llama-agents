@@ -16,8 +16,12 @@ from llama_index_instrumentation.span_handlers import BaseSpanHandler
 from pydantic import PrivateAttr
 from workflows.context import Context
 from workflows.decorators import step
+from workflows.errors import WorkflowRuntimeError
 from workflows.events import Event, StartEvent, StopEvent
-from workflows.runtime.types.step_function import SpanCancelledEvent
+from workflows.runtime.types.step_function import (
+    SpanCancelledEvent,
+    WorkflowStepOutputEvent,
+)
 from workflows.workflow import Workflow
 
 
@@ -102,6 +106,59 @@ def event_tracker() -> Generator[EventTracker, None, None]:
 
 class WaitEvent(Event):
     value: str
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"), [(0, "[0 events]"), (1, "[1 event]"), (2, "[2 events]")]
+)
+async def test_fan_out_emits_one_output_summary_per_span(
+    event_tracker: EventTracker, count: int, expected: str
+) -> None:
+    class Join(Workflow):
+        @step
+        async def join(self, events: list[WaitEvent]) -> StopEvent:
+            return StopEvent(result=len(events))
+
+    class SyncFanOut(Join):
+        @step
+        def emit(self, ev: StartEvent) -> list[WaitEvent]:
+            return [WaitEvent(value=str(i)) for i in range(count)]
+
+    class AsyncFanOut(Join):
+        @step
+        async def emit(self, ev: StartEvent) -> list[WaitEvent]:
+            return [WaitEvent(value=str(i)) for i in range(count)]
+
+    for workflow in (SyncFanOut(), AsyncFanOut()):
+        event_tracker._events.clear()
+        assert await workflow.run() == count
+        outputs = [
+            event.output
+            for event in event_tracker._events
+            if isinstance(event, WorkflowStepOutputEvent)
+            and event.span_id
+            and ".emit-" in event.span_id
+        ]
+        assert outputs == [expected]
+
+
+async def test_invalid_fan_out_has_no_output_summary(
+    event_tracker: EventTracker,
+) -> None:
+    class InvalidFanOut(Workflow):
+        @step
+        async def emit(self, ev: StartEvent) -> list[WaitEvent]:
+            return [WaitEvent(value="ok"), "invalid"]  # type: ignore
+
+        @step
+        async def join(self, events: list[WaitEvent]) -> StopEvent:
+            return StopEvent(result=len(events))
+
+    with pytest.raises(WorkflowRuntimeError, match="containing str"):
+        await InvalidFanOut().run()
+    assert not any(
+        isinstance(e, WorkflowStepOutputEvent) for e in event_tracker._events
+    )
 
 
 async def test_wait_for_event_does_not_produce_dropped_spans(
