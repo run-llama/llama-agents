@@ -938,3 +938,40 @@ async def test_cancel_handler_purge_query_param_wire_format() -> None:
 
     await wf_client.cancel_handler("h", purge=False)
     assert captured["purge"] == "false"
+
+
+class _UnreadErrorBody(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.read = False
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.read = True
+        yield b"error response body"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+async def test_event_stream_preserves_unread_http_status(status: int) -> None:
+    body = _UnreadErrorBody()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, stream=body)
+
+    async with _mock_client(handler) as http:
+        client = WorkflowClient(httpx_client=http)
+        with pytest.raises(httpx.HTTPStatusError) as caught:
+            async for _ in client.get_workflow_events("denied"):
+                pytest.fail("An error response must not produce workflow events")
+
+    assert caught.value.response.status_code == status
+    assert caught.value.request.method == "GET"
+    assert caught.value.request.url.path == "/events/denied"
+    assert str(status) in str(caught.value)
+    assert len(requests) == 1
+    assert not body.read
+    assert body.closed
